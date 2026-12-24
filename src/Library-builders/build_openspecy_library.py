@@ -76,6 +76,7 @@ you actually rely on.
 
 import argparse
 import os
+import re
 import sys
 import time
 import urllib.request
@@ -125,14 +126,19 @@ DEFAULT_UA = ("Mozilla/5.0 (compatible; Raman-Toolkit-OpenSpecy-builder/1.0; "
 
 # Metadata columns to try, in order, when naming a spectrum. Open Specy's
 # schema is a union of many contributing projects, so most rows populate only
-# a few of these.
-NAME_COLUMNS = ("sample_name", "material_name", "polymer_class", "material_class",
-                "spectrum_identity", "material_form", "product_name", "sample_id",
-                "material", "polymer", "name")
-COLLECTION_COLUMNS = ("collection_code", "collection", "organization",
-                      "data_source", "source", "contributor")
+# a few of these. Newer Open Specy releases store an MD5 hash in `sample_name`
+# (which is the spectrum column key) and human-readable names in `material` /
+# `material_class` / `spectrum_identity`.
+NAME_COLUMNS = ("material", "material_name", "material_class", "polymer_class",
+                "spectrum_identity", "polymer", "product_name", "name",
+                "sample_name", "material_form", "sample_id")
+COLLECTION_COLUMNS = ("library_name", "collection_code", "collection",
+                      "organization", "data_source", "source", "contributor")
 TYPE_COLUMNS = ("spectrum_type", "type", "technique", "spectra_type")
-ID_COLUMNS = ("sample_id", "spectrum_id", "id")
+ID_COLUMNS = ("sample_name", "sample_id", "spectrum_id", "id")
+FORMULA_COLUMNS = ("molform", "ideal_chemistry", "formula")
+_HEX_HASH = re.compile(r"^[0-9a-f]{24,}$", re.I)
+_GENERIC_NAMES = {"other", "unknown", "unidentified", "misc", "n/a"}
 
 
 # ============================================================================
@@ -239,13 +245,13 @@ def _find_key(mapping, *names):
     return None
 
 
-def extract_library(obj):
+def extract_library(obj, want="raman"):
     """Pulls (wavenumber, spectra_dict, metadata_rows) out of a decoded object.
 
     An OpenSpecy object is a named list of `wavenumber` (numeric) and `spectra`
-    (a data.table, one column per spectrum), usually with `metadata`. Written
-    defensively: the exact container types differ between rdata and pyreadr,
-    and Open Specy's own schema has grown over releases.
+    (a data.table / DataArray, one column per spectrum), usually with `metadata`.
+    Newer Open Specy `.rds` files group techniques at the top level under
+    `{'raman': ..., 'ftir': ..., 'nir': ...}`; `want` selects the sub-library.
     """
     if not isinstance(obj, dict):
         sys.exit(f"Unexpected .rds contents (got {type(obj).__name__}); "
@@ -257,6 +263,26 @@ def extract_library(obj):
         if isinstance(inner, dict):
             obj = inner
 
+    # Newer Open Specy .rds releases nest separate OpenSpecy objects by technique
+    # (`raman`, `ftir`, `nir`) at the top level.
+    if _find_key(obj, "wavenumber", "wavenumbers", "x") is None:
+        k_sub = _find_key(obj, want) if want in ("raman", "ftir", "nir") else None
+        if k_sub is not None and isinstance(obj[k_sub], dict):
+            obj = obj[k_sub]
+        elif want == "both":
+            subs = [obj[k] for name in ("raman", "ftir")
+                    if (k := _find_key(obj, name)) is not None and isinstance(obj[k], dict)]
+            if len(subs) == 2:
+                w0, s0, m0 = extract_library(subs[0], want="raman")
+                w1, s1, m1 = extract_library(subs[1], want="ftir")
+                if w0.shape == w1.shape and np.allclose(w0, w1, equal_nan=True):
+                    merged = dict(s0)
+                    merged.update(s1)
+                    return w0, merged, m0 + m1
+                sys.exit("This Open Specy .rds stores Raman and FT-IR on different "
+                         "wavenumber grids; build them separately with --only raman "
+                         "and --only ftir.")
+
     k_wav = _find_key(obj, "wavenumber", "wavenumbers", "x")
     k_spec = _find_key(obj, "spectra", "spectrum", "y")
     if k_wav is None or k_spec is None:
@@ -264,7 +290,7 @@ def extract_library(obj):
                  f"object (keys: {sorted(map(str, obj))[:12]}).")
 
     wav = np.asarray(_column_values(obj[k_wav]), dtype=float).ravel()
-    spectra = _as_columns(obj[k_spec])
+    spectra = _as_columns(obj[k_spec], wav_len=wav.size)
     meta = obj.get(_find_key(obj, "metadata", "meta") or "", None)
     meta_rows = _as_rows(meta) if meta is not None else []
     return wav, spectra, meta_rows
@@ -282,8 +308,8 @@ def _column_values(v):
     return np.asarray(v)
 
 
-def _as_columns(tbl):
-    """-> {column_name: 1-D array} for a data.table-ish object."""
+def _as_columns(tbl, wav_len=None):
+    """-> {column_name: 1-D array} for a data.table / DataFrame / xarray.DataArray."""
     try:
         import pandas as pd
         if isinstance(tbl, pd.DataFrame):
@@ -292,22 +318,40 @@ def _as_columns(tbl):
         pass
     if isinstance(tbl, dict):
         return {str(k): np.asarray(v) for k, v in tbl.items()}
+    # rdata decodes R matrices/arrays with dimnames as xarray.DataArray
+    if hasattr(tbl, "values") and hasattr(tbl, "dims") and getattr(tbl, "ndim", 0) == 2:
+        arr = np.asarray(tbl.values)
+        dims = list(tbl.dims)
+        coords = getattr(tbl, "coords", {})
+        if wav_len and arr.shape[0] != wav_len and arr.shape[1] == wav_len:
+            arr = arr.T
+            dims = [dims[1], dims[0]]
+        col_dim = dims[1]
+        if col_dim in coords:
+            cols = [str(c) for c in np.asarray(coords[col_dim].values).ravel()]
+        else:
+            cols = [str(i) for i in range(arr.shape[1])]
+        return {cols[i]: arr[:, i] for i in range(arr.shape[1])}
     arr = np.asarray(tbl)
     if arr.ndim == 2:
+        if wav_len and arr.shape[0] != wav_len and arr.shape[1] == wav_len:
+            arr = arr.T
         return {str(i): arr[:, i] for i in range(arr.shape[1])}
     sys.exit("Could not interpret the 'spectra' table.")
 
 
 def _as_rows(tbl):
-    """-> [ {col: value}, ... ] for a data.table-ish object."""
+    """-> [ {lowercase_col: value}, ... ] for a data.table-ish object."""
     try:
         import pandas as pd
         if isinstance(tbl, pd.DataFrame):
-            return tbl.to_dict("records")
+            df = tbl.copy()
+            df.columns = [str(c).lower() for c in df.columns]
+            return df.to_dict("records")
     except ImportError:
         pass
     if isinstance(tbl, dict):
-        cols = {str(k): list(np.asarray(v).ravel()) for k, v in tbl.items()}
+        cols = {str(k).lower(): list(np.asarray(v).ravel()) for k, v in tbl.items()}
         n = max((len(v) for v in cols.values()), default=0)
         return [{k: (v[i] if i < len(v) else None) for k, v in cols.items()}
                 for i in range(n)]
@@ -323,12 +367,33 @@ def _clean(v):
 
 def _pick(row, columns):
     for c in columns:
+        if c in row:
+            val = _clean(row[c])
+            if val:
+                return val
+            continue
         for key in row:
             if str(key).lower() == c:
                 val = _clean(row[key])
                 if val:
                     return val
     return ""
+
+
+def _pick_name(row):
+    """Pick the best human-readable compound/material name, avoiding hex hashes and generic 'other'."""
+    fallback = ""
+    for c in NAME_COLUMNS:
+        val = _pick(row, (c,))
+        if not val:
+            continue
+        low = val.lower()
+        if low in _GENERIC_NAMES or _HEX_HASH.match(val):
+            if not fallback:
+                fallback = val
+            continue
+        return val
+    return fallback
 
 
 # ============================================================================
@@ -408,7 +473,7 @@ def build(wav, spectra, meta_rows, args):
                     skipped_type += 1
                     continue
 
-            name = _pick(row, NAME_COLUMNS) or col
+            name = _pick_name(row) or col
             collection = _pick(row, COLLECTION_COLUMNS)
             if flt and flt not in f"{name} {collection} {col}".lower():
                 skipped_filter += 1
@@ -443,20 +508,21 @@ def build(wav, spectra, meta_rows, args):
             if gid in grp:
                 gid = f"{gid}_{n}"
             g = grp.create_group(gid)
-            g.create_dataset("x", data=x.astype("float32"), compression="gzip")
-            g.create_dataset("y", data=y.astype("float32"), compression="gzip")
+            _ds(g, "x", x.astype("float32"))
+            _ds(g, "y", y.astype("float32"))
             _ds(g, "peaks", px.astype("float32"))
             _ds(g, "intensities", py.astype("float32"))
 
             g.attrs["name"] = name
             g.attrs["rod_id"] = ""
-            g.attrs["rruff_id"] = str(col)      # back-compat: loaders show this
+            g.attrs["rruff_id"] = _pick(row, ("spectrum_id", "sample_id")) or str(col)
             g.attrs["cod_id"] = ""
             g.attrs["url"] = OPENSPECY_URL
             g.attrs["cod_url"] = ""
             g.attrs["peaks"] = px.astype("float32")
             g.attrs["mineral"] = ""
-            g.attrs["formula"] = ""
+            g.attrs["formula"] = _pick(row, FORMULA_COLUMNS)
+            g.attrs["material_class"] = _pick(row, ("material_class", "polymer_class"))
             g.attrs["collection"] = collection
             g.attrs["spectrum_type"] = stype or (want if want != "both" else "raman")
             g.attrs["laser_nm"] = _pick(row, ("laser_light_used", "laser", "excitation"))
@@ -568,10 +634,11 @@ def main(argv=None):
     if args.from_csv:
         wav, spectra, meta = load_from_csv(args.from_csv, args.metadata_csv)
     else:
+        want = "both" if getattr(args, "include_ftir", False) else getattr(args, "only", "raman")
         path = download_rds(args.type, args.cache, use_aws=not args.osf,
                             offline=args.offline)
         print("Decoding .rds ...")
-        wav, spectra, meta = extract_library(decode_rds(path))
+        wav, spectra, meta = extract_library(decode_rds(path), want=want)
 
     build(wav, spectra, meta, args)
 
