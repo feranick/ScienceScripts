@@ -307,6 +307,12 @@
     <script>
         const VERSION_TAG = "v2026.07.29.2";
 
+        function escapeHtml(s) {
+            return String(s == null ? '' : s)
+                .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+        }
+
         let persistentDatasets = {};
         let fittingModeActive = false;
         let normalizationModeActive = false;
@@ -517,10 +523,13 @@
                 } else {
                     const data = persistentDatasets[key];
                     let url = null, urlTitle = 'Open reference page';
-                    if (key.startsWith("__ref_rruff_")) {
-                        url = rruffUrl(data.rruffName, data.rruffId, data.rruffUrl); urlTitle = 'Open RRUFF page';
-                    } else if (key.startsWith("__ref_cod_")) {
-                        url = data.rruffUrl || (typeof codUrl === 'function' ? codUrl(data.rruffId) : null); urlTitle = 'Open COD page';
+                    if (key.startsWith("__ref_")) {
+                        url = data.rruffUrl || null;
+                        if (!url && key.startsWith("__ref_rruff_")) {
+                            url = rruffUrl(data.rruffName, data.rruffId); urlTitle = 'Open RRUFF page';
+                        } else if (!url && (key.startsWith("__ref_cod_") || key.startsWith("__ref_lib_"))) {
+                            url = typeof codUrl === 'function' ? codUrl(data.rruffId) : null; urlTitle = 'Open COD page';
+                        }
                     }
                     let el;
                     if (url) {
@@ -622,7 +631,7 @@
                     }
                     persistentDatasets[`__fit_peak_${peakCounter}_${key}`] = { angles: rawX, intensities: yPeak, label: `${labelBase} Pk ${peakCounter} Fit` };
                     let fwhm = 2.0 * Math.sqrt(Math.LN2) * wid;
-                    let tr = document.createElement('tr'); tr.innerHTML = `<td>${labelBase}</td><td>Peak ${peakCounter}</td><td>${cent.toFixed(4)}°</td><td>${amp.toFixed(1)}</td><td>${fwhm.toFixed(4)}°</td>`;
+                    let tr = document.createElement('tr'); tr.innerHTML = `<td>${escapeHtml(labelBase)}</td><td>Peak ${peakCounter}</td><td>${cent.toFixed(4)}°</td><td>${amp.toFixed(1)}</td><td>${fwhm.toFixed(4)}°</td>`;
                     tableBody.appendChild(tr); peakCounter++;
                 }
                 persistentDatasets[`__fit_composite_${key}`] = { angles: rawX, intensities: yFitTotal, label: `${labelBase} Total Fit` };
@@ -673,8 +682,9 @@
 
         function parseCSV(text, filename) {
             const lines = text.split(/\r?\n/); 
-            let sampleId = filename.split('.')[0]; 
+            let sampleId = filename.replace(/\.[^.]+$/, '') || filename; 
             let dataStartIndex = -1;
+            let headerRowIndex = -1;
             let isInstrumentFormat = false;
 
             for (let i = 0; i < lines.length; i++) {
@@ -684,6 +694,7 @@
                     if (parts[1] && parts[1].trim()) sampleId = parts[1].trim(); 
                 }
                 if (line.includes('[Scan points]')) { 
+                    headerRowIndex = i + 1;
                     dataStartIndex = i + 2; 
                     isInstrumentFormat = true;
                     break; 
@@ -694,11 +705,23 @@
             const intensities = [];
 
             if (isInstrumentFormat) {
+                let angleIdx = 0, intensityIdx = -1;
+                if (headerRowIndex < lines.length) {
+                    const hParts = lines[headerRowIndex].split(',');
+                    hParts.forEach((part, idx) => {
+                        const p = part.toLowerCase().trim();
+                        if (p.includes('angle') || p.includes('2theta') || p.includes('2θ')) angleIdx = idx;
+                        if (p.includes('intensity') || p.includes('count')) intensityIdx = idx;
+                    });
+                    if (intensityIdx < 0) intensityIdx = hParts.length >= 3 ? 2 : 1;
+                } else {
+                    intensityIdx = 1;
+                }
                 for (let i = dataStartIndex; i < lines.length; i++) {
                     const line = lines[i].trim(); if (!line) continue;
                     const parts = line.split(',');
-                    if (parts.length >= 3) {
-                        const angleVal = parseFloat(parts[0]); const intensityVal = parseFloat(parts[2]);
+                    if (parts.length > Math.max(angleIdx, intensityIdx)) {
+                        const angleVal = parseFloat(parts[angleIdx]); const intensityVal = parseFloat(parts[intensityIdx]);
                         if (!isNaN(angleVal) && !isNaN(intensityVal)) { angles.push(angleVal); intensities.push(intensityVal); }
                     }
                 }
@@ -745,14 +768,14 @@
 
         function parseXRDML(xmlText, filename) {
             const parser = new DOMParser(); const xmlDoc = parser.parseFromString(xmlText, "text/xml");
-            let sampleId = filename.split('.')[0]; const sampleIdEl = xmlDoc.getElementsByTagName("id")[0]; if (sampleIdEl && sampleIdEl.textContent) sampleId = sampleIdEl.textContent.trim();
+            let sampleId = filename.replace(/\.[^.]+$/, '') || filename; const sampleIdEl = xmlDoc.getElementsByTagName("id")[0]; if (sampleIdEl && sampleIdEl.textContent) sampleId = sampleIdEl.textContent.trim();
             const countsEl = xmlDoc.getElementsByTagName("counts")[0]; if (!countsEl || !countsEl.textContent) throw new Error("Intensity tracking counts missing.");
             const intensities = countsEl.textContent.trim().split(/\s+/).map(Number); const positionsEl = xmlDoc.getElementsByTagName("positions"); let angles = [];
             for (let i = 0; i < positionsEl.length; i++) {
                 const node = positionsEl[i]; if (node.getAttribute("axis") === "2Theta") {
                     const listPositionEl = node.getElementsByTagName("listPosition")[0]; if (listPositionEl && listPositionEl.textContent) angles = listPositionEl.textContent.trim().split(/\s+/).map(Number);
                     else {
-                        const startEl = xmlDoc.getElementsByTagName("startPosition")[0]; const endEl = xmlDoc.getElementsByTagName("endPosition")[0]; if (startEl && endEl) angles = linspace(parseFloat(startEl.textContent), parseFloat(endEl.textContent), intensities.length);
+                        const startEl = node.getElementsByTagName("startPosition")[0]; const endEl = node.getElementsByTagName("endPosition")[0]; if (startEl && endEl) angles = linspace(parseFloat(startEl.textContent), parseFloat(endEl.textContent), intensities.length);
                     }
                     break;
                 }
@@ -988,9 +1011,9 @@
             const datasetKeys = Object.keys(persistentDatasets); if (datasetKeys.length === 0) return;
             datasetKeys.forEach(key => {
                 const dataset = persistentDatasets[key]; if (dataset.angles.length === 0) return;
-                let csvString = "Angle,Intensity\n"; for (let i = 0; i < dataset.angles.length; i++) csvString += `${dataset.angles[i].toFixed(6)},${dataset.intensities[i].toFixed(1)}\n`;
+                let csvString = "Angle,Intensity\n"; for (let i = 0; i < dataset.angles.length; i++) csvString += `${Number(dataset.angles[i]).toFixed(6)},${Number(dataset.intensities[i]).toFixed(4)}\n`;
                 const csvBlob = new Blob([csvString], { type: 'text/csv;charset=utf-8;' }); const virtualUrl = URL.createObjectURL(csvBlob);
-                const downloadAnchor = document.createElement("a"); const cleanBaseName = key.startsWith("__fit_") ? key.replace("__fit_", "fit_") : `clean_${key.split('.')[0]}`;
+                const downloadAnchor = document.createElement("a"); const baseStem = key.replace(/\.[^.]+$/, '') || key; const cleanBaseName = key.startsWith("__fit_") ? key.replace("__fit_", "fit_") : `clean_${baseStem}`;
                 downloadAnchor.setAttribute("href", virtualUrl); downloadAnchor.setAttribute("download", `${cleanBaseName}.csv`);
                 downloadAnchor.style.visibility = 'hidden'; document.body.appendChild(downloadAnchor); downloadAnchor.click(); document.body.removeChild(downloadAnchor); URL.revokeObjectURL(virtualUrl);
             });
@@ -1508,7 +1531,7 @@
                     const bar = Math.round(r.strength * 100);
                     h += `<div style="display:flex;justify-content:space-between;gap:8px;line-height:1.5;">`
                        + `<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:190px;">`
-                       + `${r.name}${r.formula ? ` <span style="color:#6c757d;">${r.formula}</span>` : ''}`
+                       + `${escapeHtml(r.name)}${r.formula ? ` <span style="color:#6c757d;">${escapeHtml(r.formula)}</span>` : ''}`
                        + `${(r.count || 1) > 1 ? ` <span style="color:#adb5bd;">&times;${r.count}</span>` : ''}</span>`
                        + `<span style="color:#6c757d;flex-shrink:0;" title="mean relative height of the matching bands">${bar}%</span></div>`;
                 }
@@ -1916,19 +1939,41 @@
         }
 
         // 8-byte ranged GET: confirms the file is really HDF5 and reads its size.
+        // Uses streaming reader + AbortController so servers that ignore Range
+        // (returning 200 OK) never cause a full multi-hundred-MB download.
         async function rangeProbe(url) {
+            const ctrl = new AbortController();
             try {
-                const r = await fetch(url, { headers: { Range: 'bytes=0-7' } });
-                if (!r.ok) return null;                       // 404 / 403
-                const buf = new Uint8Array(await r.arrayBuffer());
-                if (buf.length >= 8 && !HDF5_MAGIC.every((b, i) => buf[i] === b)) return null;
+                const r = await fetch(url, { headers: { Range: 'bytes=0-7' }, signal: ctrl.signal });
+                if (!r.ok) { ctrl.abort(); return null; }     // 404 / 403
+                let buf;
+                if (r.status === 206) {
+                    buf = new Uint8Array(await r.arrayBuffer());
+                } else if (r.body && r.body.getReader) {
+                    const reader = r.body.getReader();
+                    const acc = new Uint8Array(8);
+                    let got = 0;
+                    while (got < 8) {
+                        const { done, value } = await reader.read();
+                        if (done || !value) break;
+                        const take = Math.min(8 - got, value.length);
+                        acc.set(value.subarray(0, take), got);
+                        got += take;
+                    }
+                    try { await reader.cancel(); } catch (e) {}
+                    ctrl.abort();
+                    buf = acc.subarray(0, got);
+                } else {
+                    ctrl.abort();
+                    return null;
+                }
+                if (buf.length < 8 || !HDF5_MAGIC.every((b, i) => buf[i] === b)) return null;
                 const cr = r.headers.get('content-range');    // "bytes 0-7/2108000000"
                 if (cr) {
                     const total = parseInt(cr.split('/').pop(), 10);
                     if (!isNaN(total)) return total;
                 }
                 const len = r.headers.get('content-length');
-                // no Range support: the server sent the whole file, so that IS the size
                 return len && parseInt(len, 10) > 8 ? parseInt(len, 10) : 0;
             } catch (e) { return null; }
         }
@@ -2513,7 +2558,7 @@
                 txt.style.flex = '1'; txt.style.overflow = 'hidden';
                 txt.style.textOverflow = 'ellipsis'; txt.style.whiteSpace = 'nowrap';
                 txt.title = s.label;
-                txt.innerHTML = `${s.label} <span style="color:#6c757d;">· ${s.count.toLocaleString()}</span>`;
+                txt.innerHTML = `${escapeHtml(s.label)} <span style="color:#6c757d;">· ${s.count.toLocaleString()}</span>`;
                 row.appendChild(cb); row.appendChild(txt);
                 if (s.kind === 'lib') {
                     const del = document.createElement('span');
@@ -2767,7 +2812,7 @@
                     ? `Exclusive: ranked by F1 of recall and precision — a reference with `
                       + `unexplained strong peaks inside your measured range scores lower `
                       + `even if it contains all ${nExp} of your marked peaks. `
-                      + `Columns are score, r=recall/p=precision, +unexplained. (±${tol}`
+                      + `Columns are score, r=recall/p=precision, +unexplained. (±${tol} ° 2θ).`
                     : `Ranked across every enabled source by alignment with your ${nExp} marked peak(s) (±${tol} ° 2θ). Tick to overlay; ↗ opens the source page.`);
             scored.forEach((s, i) => {
                 const row = document.createElement('div');

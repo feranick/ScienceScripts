@@ -273,14 +273,96 @@ def discover_ids(args, cfg):
 
 _JDX_HEADER = re.compile(r"^\s*##\s*([^=]+?)\s*=\s*(.*)$")
 _NUMBER = re.compile(r"[-+]?\d*\.?\d+(?:[EeDd][-+]?\d+)?")
+_ASDF_SQZ = {'@': '0', 'A': '1', 'B': '2', 'C': '3', 'D': '4', 'E': '5',
+             'F': '6', 'G': '7', 'H': '8', 'I': '9',
+             'a': '-1', 'b': '-2', 'c': '-3', 'd': '-4', 'e': '-5',
+             'f': '-6', 'g': '-7', 'h': '-8', 'i': '-9'}
+_ASDF_DIF = {'%': '0', 'J': '1', 'K': '2', 'L': '3', 'M': '4', 'N': '5',
+             'O': '6', 'P': '7', 'Q': '8', 'R': '9',
+             'j': '-1', 'k': '-2', 'l': '-3', 'm': '-4', 'n': '-5',
+             'o': '-6', 'p': '-7', 'q': '-8', 'r': '-9'}
+_ASDF_DUP = {'S': '1', 'T': '2', 'U': '3', 'V': '4', 'W': '5', 'X': '6',
+             'Y': '7', 'Z': '8', 's': '9'}
+_AFFN_NUM = re.compile(r'^[+-]?(?:\d+\.?\d*|\.\d+)(?:[EeDd][+-]?\d+)?$')
+
+
+def _asdf_tokenize(line, has_asdf=True):
+    if not has_asdf:
+        raw_parts = [p for p in re.split(r'[\s,;]+', line.strip()) if p]
+        if raw_parts and all(_AFFN_NUM.match(p) for p in raw_parts):
+            return [('num', p.replace('D', 'E').replace('d', 'e')) for p in raw_parts]
+    toks, cur, kind, from_asdf = [], '', None, False
+    n = len(line)
+
+    def flush():
+        nonlocal cur, kind, from_asdf
+        if cur not in ('', '-', '+'):
+            toks.append((kind or 'num', cur))
+        cur, kind, from_asdf = '', None, False
+
+    i = 0
+    while i < n:
+        ch = line[i]
+        if (not from_asdf and ch in 'eEdD' and cur
+                and (cur[-1].isdigit() or cur[-1] == '.')):
+            nxt = line[i + 1] if i + 1 < n else ''
+            nxt2 = line[i + 2] if i + 2 < n else ''
+            if (nxt in '+-' and nxt2.isdigit()) or ('.' in cur and nxt.isdigit() and not has_asdf):
+                cur += 'E'
+                if nxt in '+-':
+                    cur += nxt
+                    i += 2
+                    continue
+                i += 1
+                continue
+        if ch in _ASDF_SQZ:
+            flush(); cur, kind, from_asdf = _ASDF_SQZ[ch], 'num', True
+        elif ch in _ASDF_DIF:
+            flush(); cur, kind, from_asdf = _ASDF_DIF[ch], 'dif', True
+        elif ch in _ASDF_DUP:
+            flush(); cur, kind, from_asdf = _ASDF_DUP[ch], 'dup', True
+        elif ch in '+-':
+            flush(); cur, kind, from_asdf = ('' if ch == '+' else '-'), 'num', False
+        elif ch.isdigit() or ch == '.':
+            if kind is None:
+                kind = 'num'
+            cur += ch
+        else:
+            flush()
+        i += 1
+    flush()
+    return toks
+
+
+def _asdf_expand(tokens):
+    ys, last_dif, ended_dif = [], None, False
+    for kind, text in tokens:
+        try:
+            val = float(text)
+        except ValueError:
+            continue
+        if kind == 'dup':
+            if not ys:
+                continue
+            for _ in range(int(val) - 1):
+                ys.append(ys[-1] + last_dif if last_dif is not None else ys[-1])
+        elif kind == 'dif':
+            if not ys:
+                continue
+            last_dif = val
+            ys.append(ys[-1] + val)
+            ended_dif = True
+        else:
+            ys.append(val)
+            last_dif, ended_dif = None, False
+    return ys, ended_dif
 
 
 def parse_jcamp(text):
     """Parses a ROD JCAMP-DX spectrum.
 
-    Returns (x, y, header_dict). Handles the (XY..XY) form ROD emits and the
-    common (X++(Y..Y)) equidistant form as a courtesy, since depositors
-    occasionally supply the latter.
+    Returns (x, y, header_dict). Handles both (XY..XY) and (X++(Y..Y)) including
+    ASDF compression (SQZ/DIF/DUP) and scientific notation.
     """
     header, data_lines = {}, []
     block = None          # which data-block tag opened the current run
@@ -306,36 +388,49 @@ def parse_jcamp(text):
     if not data_lines or block is None:
         raise ValueError("no data block found in JCAMP-DX")
 
-    blob = " ".join(data_lines)
+    def _num(k, default=None):
+        try:
+            return float(str(header[k]).replace("D", "E").replace("d", "e"))
+        except (KeyError, ValueError, TypeError):
+            return default
+
+    xf = _num("XFACTOR", 1.0) or 1.0
+    yf = _num("YFACTOR", 1.0) or 1.0
     kind, form = block
 
     if kind in ("XYPOINTS", "PEAK TABLE", "DATA TABLE") or "XY..XY" in form:
         nums = [float(t.replace("D", "E").replace("d", "e"))
-                for t in _NUMBER.findall(blob)]
+                for t in _NUMBER.findall(" ".join(data_lines))]
         if len(nums) < 4:
             raise ValueError("too few data points")
         if len(nums) % 2:
             nums = nums[:-1]
         arr = np.asarray(nums, dtype=float).reshape(-1, 2)
-        x, y = arr[:, 0], arr[:, 1]
+        x, y = arr[:, 0] * xf, arr[:, 1] * yf
     else:
-        # (X++(Y..Y)): first number of each line is X, the rest are Y on an
-        # equidistant grid defined by FIRSTX/LASTX/NPOINTS.
-        ys = []
-        for line in data_lines:
-            toks = _NUMBER.findall(line)
-            if len(toks) > 1:
-                ys.extend(float(t.replace("D", "E")) for t in toks[1:])
+        has_asdf = any(re.search(r'[@A-CF-Za-cf-z%]', ln) for ln in data_lines)
+        ys, prev_dif = [], False
+        for raw in data_lines:
+            toks = _asdf_tokenize(raw, has_asdf=has_asdf)
+            if not toks:
+                continue
+            line_ys, ended_dif = _asdf_expand(toks[1:])
+            if prev_dif and ys and line_ys and abs(line_ys[0] - ys[-1]) <= max(1e-6, 1e-4 * abs(ys[-1])):
+                line_ys = line_ys[1:]
+            ys.extend(line_ys)
+            prev_dif = ended_dif
         if len(ys) < 4:
             raise ValueError("too few data points")
-        y = np.asarray(ys, dtype=float)
-        x0 = float(header.get("FIRSTX", 0.0))
-        x1 = float(header.get("LASTX", len(y) - 1))
-        x = np.linspace(x0, x1, len(y))
-
-    xf = float(header.get("XFACTOR", 1.0) or 1.0)
-    yf = float(header.get("YFACTOR", 1.0) or 1.0)
-    x, y = x * xf, y * yf
+        y = np.asarray(ys, dtype=float) * yf
+        n = len(y)
+        x0, x1, dx = _num("FIRSTX"), _num("LASTX"), _num("DELTAX")
+        # FIRSTX/LASTX are already in final units; do not double-scale by XFACTOR.
+        if x0 is not None and x1 is not None and n > 1:
+            x = np.linspace(x0, x1, n)
+        elif x0 is not None and dx is not None:
+            x = x0 + np.arange(n) * dx
+        else:
+            x = np.arange(n, dtype=float)
 
     order = np.argsort(x)                       # some deposits run high->low
     x, y = x[order], y[order]

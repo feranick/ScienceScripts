@@ -1,9 +1,21 @@
 import pandas as pd
 import os
-import glob
 import argparse
 import sys
 import xml.etree.ElementTree as ET
+
+
+def _xrdml_ns(root):
+    """Extract XML namespace dict dynamically from any XRDML schema version."""
+    if root.tag.startswith('{'):
+        return {'x': root.tag[1:root.tag.index('}')]}
+    return {}
+
+
+def _xrdml_find(el, path, ns):
+    if ns:
+        return el.find(path, ns)
+    return el.find(path.replace('x:', ''))
 
 def process_xrd_data(input_file, output_file):
     """
@@ -44,25 +56,25 @@ def process_xrd_data(input_file, output_file):
         try:
             tree = ET.parse(input_file)
             root = tree.getroot()
-            ns = {'x': 'http://www.xrdml.com/XRDMeasurement/2.2'}
+            ns = _xrdml_ns(root)
             
             # Extract intensity counts
-            counts_el = root.find('.//x:counts', ns)
+            counts_el = _xrdml_find(root, './/x:counts', ns)
             if counts_el is None or not counts_el.text:
                 return False, "No intensity data found in XRDML structure."
             counts = [float(c) for c in counts_el.text.split()]
             
             # Extract 2Theta positional coordinates
-            pos_el = root.find('.//x:positions[@axis="2Theta"]', ns)
+            pos_el = _xrdml_find(root, './/x:positions[@axis="2Theta"]', ns)
             if pos_el is None:
                 return False, "No 2Theta positions element located."
                 
-            list_pos = pos_el.find('x:listPosition', ns)
+            list_pos = _xrdml_find(pos_el, 'x:listPosition', ns)
             if list_pos is not None and list_pos.text:
                 angles = [float(a) for a in list_pos.text.split()]
             else:
-                start_el = pos_el.find('x:startPosition', ns)
-                end_el = pos_el.find('x:endPosition', ns)
+                start_el = _xrdml_find(pos_el, 'x:startPosition', ns)
+                end_el = _xrdml_find(pos_el, 'x:endPosition', ns)
                 if start_el is not None and end_el is not None:
                     start_val = float(start_el.text)
                     end_val = float(end_el.text)
@@ -96,11 +108,13 @@ def batch_process_xrd(input_folder):
     output_folder = os.path.join(input_folder, "processed_xrd_data")
     os.makedirs(output_folder, exist_ok=True)
     
-    # Gather both file extensions
-    xrd_files = []
-    for ext in ["*.csv", "*.xrdml", "*.CSV", "*.XRDML"]:
-        xrd_files.extend(glob.glob(os.path.join(input_folder, ext)))
-    xrd_files = list(set(xrd_files)) # De-duplicate
+    # Gather both file extensions safely (works with bracketed paths and mixed case)
+    xrd_files = sorted(
+        entry.path for entry in os.scandir(input_folder)
+        if entry.is_file()
+        and os.path.splitext(entry.name)[1].lower() in ('.csv', '.xrdml')
+        and not entry.name.startswith('clean_')
+    )
     
     if not xrd_files:
         print(f"No matchable .csv or .xrdml files found in '{input_folder}'.")

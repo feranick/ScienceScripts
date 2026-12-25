@@ -588,7 +588,12 @@ def _parse_two_column_text(text, base_id):
         label = f"RRUFF: {rruff_name}" + (f" ({rruff_id})" if rruff_id else "")
     else:
         label = base_id
-    return np.array(x_list), np.array(y_list), label
+    x = np.array(x_list, dtype=float)
+    y = np.array(y_list, dtype=float)
+    if x.size > 1:
+        order = np.argsort(x)
+        x, y = x[order], y[order]
+    return x, y, label
 
 
 # ==========================================
@@ -984,13 +989,98 @@ def _rod_cif_value(cif_text, tag):
     return ""
 
 
+_ASDF_SQZ = {'@': '0', 'A': '1', 'B': '2', 'C': '3', 'D': '4', 'E': '5',
+             'F': '6', 'G': '7', 'H': '8', 'I': '9',
+             'a': '-1', 'b': '-2', 'c': '-3', 'd': '-4', 'e': '-5',
+             'f': '-6', 'g': '-7', 'h': '-8', 'i': '-9'}
+_ASDF_DIF = {'%': '0', 'J': '1', 'K': '2', 'L': '3', 'M': '4', 'N': '5',
+             'O': '6', 'P': '7', 'Q': '8', 'R': '9',
+             'j': '-1', 'k': '-2', 'l': '-3', 'm': '-4', 'n': '-5',
+             'o': '-6', 'p': '-7', 'q': '-8', 'r': '-9'}
+_ASDF_DUP = {'S': '1', 'T': '2', 'U': '3', 'V': '4', 'W': '5', 'X': '6',
+             'Y': '7', 'Z': '8', 's': '9'}
+_AFFN_NUM = re.compile(r'^[+-]?(?:\d+\.?\d*|\.\d+)(?:[EeDd][+-]?\d+)?$')
+
+
+def _asdf_tokenize(line, has_asdf=True):
+    """Splits a JCAMP data line into (kind, text) tokens ('num', 'dif', 'dup')."""
+    if not has_asdf:
+        raw_parts = [p for p in re.split(r'[\s,;]+', line.strip()) if p]
+        if raw_parts and all(_AFFN_NUM.match(p) for p in raw_parts):
+            return [('num', p.replace('D', 'E').replace('d', 'e')) for p in raw_parts]
+    toks, cur, kind, from_asdf = [], '', None, False
+    n = len(line)
+
+    def flush():
+        nonlocal cur, kind, from_asdf
+        if cur not in ('', '-', '+'):
+            toks.append((kind or 'num', cur))
+        cur, kind, from_asdf = '', None, False
+
+    i = 0
+    while i < n:
+        ch = line[i]
+        if (not from_asdf and ch in 'eEdD' and cur
+                and (cur[-1].isdigit() or cur[-1] == '.')):
+            nxt = line[i + 1] if i + 1 < n else ''
+            nxt2 = line[i + 2] if i + 2 < n else ''
+            if (nxt in '+-' and nxt2.isdigit()) or ('.' in cur and nxt.isdigit() and not has_asdf):
+                cur += 'E'
+                if nxt in '+-':
+                    cur += nxt
+                    i += 2
+                    continue
+                i += 1
+                continue
+        if ch in _ASDF_SQZ:
+            flush(); cur, kind, from_asdf = _ASDF_SQZ[ch], 'num', True
+        elif ch in _ASDF_DIF:
+            flush(); cur, kind, from_asdf = _ASDF_DIF[ch], 'dif', True
+        elif ch in _ASDF_DUP:
+            flush(); cur, kind, from_asdf = _ASDF_DUP[ch], 'dup', True
+        elif ch in '+-':
+            flush(); cur, kind, from_asdf = ('' if ch == '+' else '-'), 'num', False
+        elif ch.isdigit() or ch == '.':
+            if kind is None:
+                kind = 'num'
+            cur += ch
+        else:
+            flush()
+        i += 1
+    flush()
+    return toks
+
+
+def _asdf_expand(tokens):
+    """Reconstructs the Y values of one line. Returns (values, ended_in_dif)."""
+    ys, last_dif, ended_dif = [], None, False
+    for kind, text in tokens:
+        try:
+            val = float(text)
+        except ValueError:
+            continue
+        if kind == 'dup':
+            if not ys:
+                continue
+            for _ in range(int(val) - 1):
+                ys.append(ys[-1] + last_dif if last_dif is not None else ys[-1])
+        elif kind == 'dif':
+            if not ys:
+                continue
+            last_dif = val
+            ys.append(ys[-1] + val)
+            ended_dif = True
+        else:
+            ys.append(val)
+            last_dif, ended_dif = None, False
+    return ys, ended_dif
+
+
 def parse_jcamp_dx(text):
     """Parses a JCAMP-DX spectrum. Returns (x, y, header).
 
-    Handles the (XY..XY) point-pair form ROD emits and the equidistant
-    (X++(Y..Y)) form some depositors use. Shared by the ROD online fetch and
-    the generic .jdx file importer, so anything the user downloads by hand from
-    another database (SDBS included) opens the same way.
+    Supports both ##XYDATA=(X++(Y..Y)) (AFFN/PAC/SQZ/DIF/DUP) and
+    ##XYPOINTS=(XY..XY) point-pair forms.
     """
     header, data_lines = {}, []
     block, collecting = None, False
@@ -1010,6 +1100,14 @@ def parse_jcamp_dx(text):
     if not data_lines or block is None:
         raise ValueError("no data block found in JCAMP-DX")
 
+    def _num(k, default=None):
+        try:
+            return float(str(header[k]).replace('D', 'E').replace('d', 'e'))
+        except (KeyError, ValueError, TypeError):
+            return default
+
+    xfactor = _num("XFACTOR", 1.0) or 1.0
+    yfactor = _num("YFACTOR", 1.0) or 1.0
     num = r"[-+]?\d*\.?\d+(?:[EeDd][-+]?\d+)?"
     kind, form = block
     if kind in ("XYPOINTS", "PEAK TABLE", "DATA TABLE") or "XY..XY" in form:
@@ -1020,27 +1118,38 @@ def parse_jcamp_dx(text):
         if len(nums) % 2:
             nums = nums[:-1]
         arr = np.asarray(nums, dtype=float).reshape(-1, 2)
-        x, y = arr[:, 0], arr[:, 1]
+        x, y = arr[:, 0] * xfactor, arr[:, 1] * yfactor
     else:
-        ys = []
-        for line in data_lines:
-            toks = re.findall(num, line)
-            if len(toks) > 1:
-                ys.extend(float(t.replace("D", "E")) for t in toks[1:])
-        if len(ys) < 4:
+        has_asdf = any(re.search(r'[@A-CF-Za-cf-z%]', ln) for ln in data_lines)
+        ys, prev_dif = [], False
+        for raw in data_lines:
+            toks = _asdf_tokenize(raw, has_asdf=has_asdf)
+            if not toks:
+                continue
+            line_ys, ended_dif = _asdf_expand(toks[1:])
+            if prev_dif and ys and line_ys and abs(line_ys[0] - ys[-1]) <= max(1e-6, 1e-4 * abs(ys[-1])):
+                line_ys = line_ys[1:]
+            ys.extend(line_ys)
+            prev_dif = ended_dif
+        if len(ys) < 2:
             raise ValueError("too few data points")
-        y = np.asarray(ys, dtype=float)
-        x = np.linspace(float(header.get("FIRSTX", 0.0)),
-                        float(header.get("LASTX", len(y) - 1)), len(y))
+        y = np.asarray(ys, dtype=float) * yfactor
+        n = len(y)
+        firstx, lastx, deltax = _num("FIRSTX"), _num("LASTX"), _num("DELTAX")
+        # FIRSTX/LASTX are already in final units; do not double-multiply by XFACTOR.
+        if firstx is not None and lastx is not None and n > 1:
+            x = np.linspace(firstx, lastx, n)
+        elif firstx is not None and deltax is not None:
+            x = firstx + np.arange(n) * deltax
+        else:
+            x = np.arange(n, dtype=float)
 
-    x = x * float(header.get("XFACTOR", 1.0) or 1.0)
-    y = y * float(header.get("YFACTOR", 1.0) or 1.0)
     order = np.argsort(x)                          # some deposits run high->low
     x, y = x[order], y[order]
     good = np.isfinite(x) & np.isfinite(y)
     x, y = x[good], y[good]
-    if x.size < 5:
-        raise ValueError("fewer than 5 finite points")
+    if x.size < 2:
+        raise ValueError("fewer than 2 finite points")
     return x, y, header
 
 
@@ -1296,6 +1405,10 @@ class RamanPlotterGUI:
         self.ent_rod_scan_cap = ttk.Entry(rod_field_row, width=5)
         self.ent_rod_scan_cap.insert(0, "100")
         self.ent_rod_scan_cap.pack(side="left", padx=(3, 0))
+        self.btn_rod_online_match = ttk.Button(
+            mf, text="🎯 Match ROD Online (uses query)",
+            command=self._rod_trigger_online_match)
+        self.btn_rod_online_match.pack(fill="x", pady=2)
 
         ttk.Separator(mf, orient="horizontal").pack(fill="x", pady=4)
         ttk.Label(mf, text="SDBS (organic compounds)", font=("Helvetica", 8, "bold")).pack(anchor="w")
@@ -1312,7 +1425,7 @@ class RamanPlotterGUI:
         self.ent_match_tol = self.ent_db_match_tol
         self.rruff_status_var = self.db_status_var
         self.rod_status_var = self.db_status_var
-        self.btn_rod_match = self.btn_db_match
+        self.btn_rod_match = self.btn_rod_online_match
         self.btn_rruff_match = self.btn_db_match
         self.ent_sdbs_query = self.ent_db_query
         self.rruff_results_list = self.db_results_list
@@ -1693,6 +1806,8 @@ class RamanPlotterGUI:
         self.ax.clear()
         self.configure_axis_labels()
         self.cursor_line = None
+        self._peakid_annot = None
+        self._peakid_last = None
         self.fitted_curves_artists = []
         self.guess_lines_artists = []
         self.line_map = {}
@@ -1744,13 +1859,15 @@ class RamanPlotterGUI:
             y_data = self.active_datasets[key]['intensities']
             label_base = self.active_datasets[key]['label']
             p0 = []; bounds_min = []; bounds_max = []
+            max_y = max(float(np.max(y_data)), 1e-6) if len(y_data) else 1.0
+            amp_upper = max(max_y * 2.0, 1e-3)
             for g_x in self.peak_guesses:
                 idx = np.argmin(np.abs(x_data - g_x))
-                amp_guess = float(y_data[idx])
+                amp_guess = min(max(float(y_data[idx]), 1e-6), amp_upper * 0.99)
                 # Raman bands are typically a few to tens of cm-1 wide
                 p0.extend([amp_guess, g_x, 10.0])
                 bounds_min.extend([0.0, g_x - 25.0, 0.5])
-                bounds_max.extend([float(np.max(y_data)) * 2.0, g_x + 25.0, 200.0])
+                bounds_max.extend([amp_upper, g_x + 25.0, 200.0])
             try:
                 p_opt, _ = curve_fit(multi_gaussian_composite, x_data, y_data, p0=p0, bounds=(bounds_min, bounds_max))
                 y_fit_total = multi_gaussian_composite(x_data, *p_opt)
@@ -1769,7 +1886,9 @@ class RamanPlotterGUI:
                 self.active_datasets[f"__fit_overall_composite_{key}"] = {'angles': x_data, 'intensities': y_fit_total, 'label': f"{label_base} Overall Fit"}
             except Exception as e:
                 fit_errors.append(f"{label_base}: {e}")
-        self.ax.legend(loc="upper right", frameon=True, fontsize=8); self.canvas.draw()
+        self.ax.legend(loc="upper right", frameon=True, fontsize=8)
+        self.refresh_checkbox_targets_panel()
+        self.canvas.draw()
         if fit_errors: messagebox.showerror("Fitting Errors Encountered", "\n".join(fit_errors))
 
     def select_and_plot_files(self):
@@ -2486,6 +2605,8 @@ class RamanPlotterGUI:
                     continue
                 self.db_hits.append({'kind': s['kind'], 'tag': self._db_tag(s['kind'], e),
                                      'rec': e})
+                if len(self.db_hits) >= 400:
+                    break
             if len(self.db_hits) >= 400:
                 break
 
@@ -2645,9 +2766,11 @@ class RamanPlotterGUI:
         no_inten = 0
 
         scored, scanned = [], 0
-        for s in sources:
-            if s['kind'] == 'online':
-                continue                       # bounded online scan stays separate
+        offline_sources = [s for s in sources if s['kind'] != 'online']
+        if not offline_sources and any(s['kind'] == 'online' for s in sources):
+            self._rod_match_online(exp_peaks, tolerance)
+            return
+        for s in offline_sources:
             for e in s['entries']:
                 if q and q not in self._db_haystack(s['kind'], e):
                     continue
@@ -3187,12 +3310,25 @@ class RamanPlotterGUI:
         self._rod_scan_cancel = True
         self.rod_status_var.set("ROD online: stopping …")
 
+    def _rod_trigger_online_match(self):
+        if not self.peak_guesses:
+            messagebox.showinfo(
+                "Mark Peaks First",
+                "Turn on '🎯 Peak Selection', then right-click on the plot to mark the "
+                "peaks you want to match.")
+            return
+        try:
+            tolerance = float(self.ent_db_match_tol.get().strip())
+        except ValueError:
+            tolerance = 12.0
+        self._rod_match_online(list(self.peak_guesses), tolerance)
+
     def _rod_set_scanning(self, scanning):
         if scanning:
             self.btn_rod_match.config(text="⏹ Stop scanning", command=self._rod_stop_scan)
         else:
-            self.btn_rod_match.config(text="🎯 Match by Selected Peaks (ROD)",
-                                      command=self.rod_match_by_peaks)
+            self.btn_rod_match.config(text="🎯 Match ROD Online (uses query)",
+                                      command=self._rod_trigger_online_match)
 
     def _rod_match_online(self, exp_peaks, tolerance):
         """Bounded online match: narrow with a query, download only that subset,
@@ -3402,6 +3538,7 @@ class RamanPlotterGUI:
         if self.active_datasets:
             self.save_to_history()
         self.active_datasets.clear(); self.clear_fitted_artists(); self.cursor_line = None
+        self._peakid_annot = None; self._peakid_last = None
         self.ax.clear(); self.configure_axis_labels(); self.refresh_checkbox_targets_panel(); self.canvas.draw()
         self.fitting_mode_active = False; self.normalization_mode_active = False
         self.adjust_mode = None; self.adjust_armed = False; self.line_map = {}

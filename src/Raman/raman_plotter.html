@@ -153,7 +153,7 @@
 
         <button type="button" class="btn-upload" onclick="pickFiles()">📁 Click to Select File(s)</button>
         <input type="file" id="raman-files" multiple onchange="handleFileSelections(event)">
-        <div style="font-size: 0.72rem; color: #6c757d; margin: -4px 0 2px;">Supported: .h5, .hdf5, .xml, .txt, .csv, .dat, .asc &nbsp;·&nbsp; (or <b>All Files</b>).</div>
+        <div style="font-size: 0.72rem; color: #6c757d; margin: -4px 0 2px;">Supported: .h5, .hdf5, .xml, .jdx, .dx, .txt, .csv, .dat, .asc &nbsp;·&nbsp; (or <b>All Files</b>).</div>
 
         <hr style="border: 0; border-top: 1px solid #e9ecef; margin: 3px 0;">
 
@@ -333,6 +333,12 @@
 
     <script>
         const VERSION_TAG = "raman-v2026.07.29.2";
+
+        function escapeHtml(s) {
+            return String(s == null ? '' : s)
+                .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+        }
 
         let persistentDatasets = {};
         let fittingModeActive = false;
@@ -726,7 +732,7 @@
                     }
                     persistentDatasets[`__fit_peak_${peakCounter}_${key}`] = { angles: rawX, intensities: yPeak, label: `${labelBase} Pk ${peakCounter} Fit` };
                     let fwhm = 2.0 * Math.sqrt(Math.LN2) * wid;
-                    let tr = document.createElement('tr'); tr.innerHTML = `<td>${labelBase}</td><td>Peak ${peakCounter}</td><td>${cent.toFixed(2)}</td><td>${amp.toFixed(1)}</td><td>${fwhm.toFixed(2)}</td>`;
+                    let tr = document.createElement('tr'); tr.innerHTML = `<td>${escapeHtml(labelBase)}</td><td>Peak ${peakCounter}</td><td>${cent.toFixed(2)}</td><td>${amp.toFixed(1)}</td><td>${fwhm.toFixed(2)}</td>`;
                     tableBody.appendChild(tr); peakCounter++;
                 }
                 persistentDatasets[`__fit_composite_${key}`] = { angles: rawX, intensities: yFitTotal, label: `${labelBase} Total Fit` };
@@ -737,9 +743,10 @@
         // Named filter groups mirroring the desktop (tkinter) dialog. Used by the
         // File System Access API when available (Chrome/Edge); "All Files" is added.
         const FILE_PICKER_TYPES = [
-            { description: "Raman Datasets (.h5 .xml .txt .csv .dat .asc)", accept: { "application/octet-stream": [".h5", ".hdf5", ".xml", ".txt", ".csv", ".dat", ".asc"] } },
+            { description: "Raman Datasets (.h5 .xml .jdx .txt .csv .dat .asc)", accept: { "application/octet-stream": [".h5", ".hdf5", ".xml", ".jdx", ".dx", ".jcm", ".txt", ".csv", ".dat", ".asc"] } },
             { description: "HORIBA LabSpec HDF5 (.h5, .hdf5)", accept: { "application/octet-stream": [".h5", ".hdf5"] } },
             { description: "HORIBA LabSpec XML (.xml)", accept: { "application/xml": [".xml"] } },
+            { description: "JCAMP-DX (.jdx, .dx, .jcm)", accept: { "application/octet-stream": [".jdx", ".dx", ".jcm"] } },
             { description: "Text / CSV / RRUFF (.txt .csv .dat .asc)", accept: { "text/plain": [".txt", ".csv", ".dat", ".asc"] } }
         ];
 
@@ -803,6 +810,10 @@
                                         if (!persistentDatasets[key]) persistentDatasets[key] = spec;
                                     });
                                 }
+                            } else if (extension === 'jdx' || extension === 'dx' || extension === 'jcm') {
+                                if (persistentDatasets[file.name]) { finalize(); return; }
+                                const parsed = parseJCAMP(e.target.result, file.name);
+                                if (parsed) { saveToHistory(); persistentDatasets[file.name] = parsed; }
                             } else {
                                 if (persistentDatasets[file.name]) { finalize(); return; }
                                 const parsed = parseTwoColumn(e.target.result, file.name);
@@ -948,13 +959,142 @@
             return [v];
         }
 
+        // JCAMP-DX parser supporting both (XY..XY) and (X++(Y..Y)) with ASDF (SQZ/DIF/DUP)
+        // and AFFN scientific notation.
+        const _ASDF_SQZ = { '@':'0', A:'1', B:'2', C:'3', D:'4', E:'5', F:'6', G:'7', H:'8', I:'9',
+                            a:'-1', b:'-2', c:'-3', d:'-4', e:'-5', f:'-6', g:'-7', h:'-8', i:'-9' };
+        const _ASDF_DIF = { '%':'0', J:'1', K:'2', L:'3', M:'4', N:'5', O:'6', P:'7', Q:'8', R:'9',
+                            j:'-1', k:'-2', l:'-3', m:'-4', n:'-5', o:'-6', p:'-7', q:'-8', r:'-9' };
+        const _ASDF_DUP = { S:'1', T:'2', U:'3', V:'4', W:'5', X:'6', Y:'7', Z:'8', s:'9' };
+        const _AFFN_NUM = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[EeDd][+-]?\d+)?$/;
+
+        function _asdfTokenize(line, hasAsdf) {
+            if (!hasAsdf) {
+                const rawParts = line.trim().split(/[\s,;]+/).filter(Boolean);
+                if (rawParts.length && rawParts.every(p => _AFFN_NUM.test(p))) {
+                    return rawParts.map(p => ['num', p.replace(/[Dd]/g, 'E')]);
+                }
+            }
+            const toks = []; let cur = '', kind = null, fromAsdf = false;
+            const flush = () => { if (cur !== '' && cur !== '-' && cur !== '+') toks.push([kind || 'num', cur]); cur = ''; kind = null; fromAsdf = false; };
+            for (let i = 0; i < line.length; i++) {
+                const ch = line[i];
+                if (!fromAsdf && (ch === 'e' || ch === 'E' || ch === 'd' || ch === 'D') && cur.length) {
+                    const prev = cur[cur.length - 1];
+                    if ((prev >= '0' && prev <= '9') || prev === '.') {
+                        const nxt = line[i + 1] || '', nxt2 = line[i + 2] || '';
+                        const signedExp = (nxt === '+' || nxt === '-') && nxt2 >= '0' && nxt2 <= '9';
+                        const floatExp = cur.includes('.') && nxt >= '0' && nxt <= '9' && !hasAsdf;
+                        if (signedExp || floatExp) {
+                            cur += 'E';
+                            if (nxt === '+' || nxt === '-') { cur += nxt; i++; }
+                            continue;
+                        }
+                    }
+                }
+                if (_ASDF_SQZ[ch] !== undefined) { flush(); cur = _ASDF_SQZ[ch]; kind = 'num'; fromAsdf = true; }
+                else if (_ASDF_DIF[ch] !== undefined) { flush(); cur = _ASDF_DIF[ch]; kind = 'dif'; fromAsdf = true; }
+                else if (_ASDF_DUP[ch] !== undefined) { flush(); cur = _ASDF_DUP[ch]; kind = 'dup'; fromAsdf = true; }
+                else if (ch === '+' || ch === '-') { flush(); cur = (ch === '+' ? '' : '-'); kind = 'num'; fromAsdf = false; }
+                else if ((ch >= '0' && ch <= '9') || ch === '.') { if (kind === null) kind = 'num'; cur += ch; }
+                else { flush(); }
+            }
+            flush();
+            return toks;
+        }
+
+        function _asdfExpand(tokens) {
+            const ys = []; let lastDif = null, endedDif = false;
+            for (const [kind, text] of tokens) {
+                const val = parseFloat(text);
+                if (isNaN(val)) continue;
+                if (kind === 'dup') {
+                    if (!ys.length) continue;
+                    const count = Math.floor(val);
+                    for (let k = 1; k < count; k++) ys.push(lastDif !== null ? ys[ys.length - 1] + lastDif : ys[ys.length - 1]);
+                } else if (kind === 'dif') {
+                    if (!ys.length) continue;
+                    lastDif = val; ys.push(ys[ys.length - 1] + val); endedDif = true;
+                } else {
+                    ys.push(val); lastDif = null; endedDif = false;
+                }
+            }
+            return [ys, endedDif];
+        }
+
+        function parseJCAMP(text, filename) {
+            const hdr = {}, dataLines = [];
+            let block = null, collecting = false;
+            for (const line of text.split(/\r?\n/)) {
+                const m = line.match(/^\s*##\s*([^=]+?)\s*=\s*(.*)$/);
+                if (m) {
+                    const key = m[1].trim().toUpperCase(), val = m[2].trim();
+                    hdr[key] = val;
+                    if (key === 'XYDATA' || key === 'XYPOINTS' || key === 'PEAK TABLE' || key === 'DATA TABLE') {
+                        block = [key, val.toUpperCase()]; collecting = true;
+                    } else { collecting = false; }
+                    continue;
+                }
+                if (collecting && line.trim()) dataLines.push(line);
+            }
+            if (!dataLines.length || !block) throw new Error("No ##XYDATA / ##XYPOINTS block found.");
+            const num = (k, d) => { if (hdr[k] === undefined) return d; const v = parseFloat(String(hdr[k]).replace(/[Dd]/g, 'E')); return isNaN(v) ? d : v; };
+            const xfactor = num('XFACTOR', 1) || 1, yfactor = num('YFACTOR', 1) || 1;
+            const [kind, form] = block;
+            let rawX = [], rawY = [];
+            if (kind === 'XYPOINTS' || kind === 'PEAK TABLE' || kind === 'DATA TABLE' || form.includes('XY..XY')) {
+                const matches = dataLines.join(' ').match(/[-+]?\d*\.?\d+(?:[EeDd][-+]?\d+)?/g) || [];
+                const pairs = Math.floor(matches.length / 2);
+                if (pairs < 2) throw new Error("Too few data points in JCAMP file.");
+                for (let i = 0; i < pairs * 2; i += 2) {
+                    rawX.push(parseFloat(matches[i].replace(/[Dd]/g, 'E')) * xfactor);
+                    rawY.push(parseFloat(matches[i + 1].replace(/[Dd]/g, 'E')) * yfactor);
+                }
+            } else {
+                const hasAsdf = dataLines.some(ln => /[@A-CF-Za-cf-z%]/.test(ln));
+                const ys = []; let prevDif = false;
+                for (const raw of dataLines) {
+                    const toks = _asdfTokenize(raw, hasAsdf);
+                    if (!toks.length) continue;
+                    let [lineYs, endedDif] = _asdfExpand(toks.slice(1));
+                    if (prevDif && ys.length && lineYs.length && Math.abs(lineYs[0] - ys[ys.length - 1]) <= Math.max(1e-6, 1e-4 * Math.abs(ys[ys.length - 1]))) {
+                        lineYs = lineYs.slice(1);
+                    }
+                    for (let k = 0; k < lineYs.length; k++) ys.push(lineYs[k]);
+                    prevDif = endedDif;
+                }
+                if (ys.length < 2) throw new Error("No numeric data parsed from JCAMP file.");
+                rawY = ys.map(v => v * yfactor);
+                const n = rawY.length;
+                const firstx = num('FIRSTX', null), lastx = num('LASTX', null), deltax = num('DELTAX', null);
+                if (firstx !== null && lastx !== null && n > 1) {
+                    const step = (lastx - firstx) / (n - 1);
+                    for (let k = 0; k < n; k++) rawX.push(firstx + k * step);
+                } else if (firstx !== null && deltax !== null) {
+                    for (let k = 0; k < n; k++) rawX.push(firstx + k * deltax);
+                } else {
+                    for (let k = 0; k < n; k++) rawX.push(k);
+                }
+            }
+            const idx = [];
+            for (let i = 0; i < rawX.length; i++) if (isFinite(rawX[i]) && isFinite(rawY[i])) idx.push(i);
+            idx.sort((a, b) => rawX[a] - rawX[b]);
+            if (idx.length < 2) throw new Error("Fewer than 2 finite points in JCAMP file.");
+            const angles = idx.map(i => rawX[i]), intensities = idx.map(i => rawY[i]);
+            const baseId = filename.replace(/\.[^.]+$/, '') || filename;
+            let label = (hdr.TITLE || '').trim() || baseId;
+            const dtype = (hdr['DATA TYPE'] || '').trim().toUpperCase();
+            if (dtype && !dtype.includes('RAMAN')) label += ` [${dtype}]`;
+            return { angles, intensities, label };
+        }
+
         // Two-column text, RRUFF-aware. RRUFF files carry '##' metadata lines
         // such as ##NAMES=Quartz and ##RRUFFID=R040031.
         function parseTwoColumn(text, filename) {
             const lines = text.split(/\r?\n/);
             let sampleId = filename.split('.').slice(0, -1).join('.') || filename;
             let rruffName = null, rruffId = null;
-            const angles = []; const intensities = [];
+            const rawX = []; const rawY = [];
             for (let i = 0; i < lines.length; i++) {
                 const line = lines[i].trim(); if (!line) continue;
                 if (line.startsWith('#')) {
@@ -973,9 +1113,11 @@
                 else parts = line.split(/\s+/);
                 if (parts.length < 2) continue;
                 const xv = parseFloat(parts[0]); const yv = parseFloat(parts[1]);
-                if (!isNaN(xv) && !isNaN(yv)) { angles.push(xv); intensities.push(yv); }
+                if (!isNaN(xv) && !isNaN(yv)) { rawX.push(xv); rawY.push(yv); }
             }
-            if (angles.length === 0) throw new Error("Could not parse two numeric columns (Raman shift, Intensity).");
+            if (rawX.length === 0) throw new Error("Could not parse two numeric columns (Raman shift, Intensity).");
+            const idx = rawX.map((_, i) => i).sort((a, b) => rawX[a] - rawX[b]);
+            const angles = idx.map(i => rawX[i]), intensities = idx.map(i => rawY[i]);
             const label = rruffName ? (`RRUFF: ${rruffName}` + (rruffId ? ` (${rruffId})` : "")) : sampleId;
             return { angles, intensities, label };
         }
@@ -1686,18 +1828,38 @@
 
         // 8-byte ranged GET: confirms the file is really HDF5 and reads its size.
         async function rangeProbe(url) {
+            const ctrl = new AbortController();
             try {
-                const r = await fetch(url, { headers: { Range: 'bytes=0-7' } });
-                if (!r.ok) return null;                       // 404 / 403
-                const buf = new Uint8Array(await r.arrayBuffer());
-                if (buf.length >= 8 && !HDF5_MAGIC.every((b, i) => buf[i] === b)) return null;
-                const cr = r.headers.get('content-range');    // "bytes 0-7/2108000000"
+                const r = await fetch(url, { headers: { Range: 'bytes=0-7' }, signal: ctrl.signal });
+                if (!r.ok) { ctrl.abort(); return null; }
+                let buf;
+                if (r.status === 206) {
+                    buf = new Uint8Array(await r.arrayBuffer());
+                } else if (r.body && r.body.getReader) {
+                    const reader = r.body.getReader();
+                    const acc = new Uint8Array(8);
+                    let got = 0;
+                    while (got < 8) {
+                        const { done, value } = await reader.read();
+                        if (done || !value) break;
+                        const take = Math.min(8 - got, value.length);
+                        acc.set(value.subarray(0, take), got);
+                        got += take;
+                    }
+                    try { await reader.cancel(); } catch (e) {}
+                    ctrl.abort();
+                    buf = acc.subarray(0, got);
+                } else {
+                    ctrl.abort();
+                    return null;
+                }
+                if (buf.length < 8 || !HDF5_MAGIC.every((b, i) => buf[i] === b)) return null;
+                const cr = r.headers.get('content-range');
                 if (cr) {
                     const total = parseInt(cr.split('/').pop(), 10);
                     if (!isNaN(total)) return total;
                 }
                 const len = r.headers.get('content-length');
-                // no Range support: the server sent the whole file, so that IS the size
                 return len && parseInt(len, 10) > 8 ? parseInt(len, 10) : 0;
             } catch (e) { return null; }
         }
@@ -1962,7 +2124,7 @@
                 txt.style.flex = '1'; txt.style.overflow = 'hidden';
                 txt.style.textOverflow = 'ellipsis'; txt.style.whiteSpace = 'nowrap';
                 txt.title = s.label;
-                txt.innerHTML = `${s.label} <span style="color:#6c757d;">· ${s.count.toLocaleString()}</span>`;
+                txt.innerHTML = `${escapeHtml(s.label)} <span style="color:#6c757d;">· ${s.count.toLocaleString()}</span>`;
                 row.appendChild(cb); row.appendChild(txt);
                 if (s.kind === 'lib') {
                     const del = document.createElement('span');
@@ -2207,7 +2369,7 @@
                     ? `Exclusive: ranked by F1 of recall and precision — a reference with `
                       + `unexplained strong peaks inside your measured range scores lower `
                       + `even if it contains all ${nExp} of your marked peaks. `
-                      + `Columns are score, r=recall/p=precision, +unexplained. (±${tol}`
+                      + `Columns are score, r=recall/p=precision, +unexplained. (±${tol} cm⁻¹).`
                     : `Ranked across every enabled source by alignment with your ${nExp} marked peak(s) (±${tol} cm⁻¹). Tick to overlay; ↗ opens the source page.`);
             scored.forEach((s, i) => {
                 const row = document.createElement('div');
@@ -2723,7 +2885,7 @@
                     const bar = Math.round(r.strength * 100);
                     h += `<div style="display:flex;justify-content:space-between;gap:8px;line-height:1.5;">`
                        + `<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:190px;">`
-                       + `${r.name}${r.formula ? ` <span style="color:#6c757d;">${r.formula}</span>` : ''}`
+                       + `${escapeHtml(r.name)}${r.formula ? ` <span style="color:#6c757d;">${escapeHtml(r.formula)}</span>` : ''}`
                        + `${(r.count || 1) > 1 ? ` <span style="color:#adb5bd;">&times;${r.count}</span>` : ''}</span>`
                        + `<span style="color:#6c757d;flex-shrink:0;" title="mean relative height of the matching bands">${bar}%</span></div>`;
                 }

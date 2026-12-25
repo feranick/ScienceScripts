@@ -47,11 +47,12 @@ Requires: numpy, pillow, reportlab. (pytesseract optional, for --ocr.)
 """
 
 import argparse
-import glob
 import json
 import os
 import re
 import sys
+import tempfile
+from xml.sax.saxutils import escape as _xml_escape
 
 import numpy as np
 from PIL import Image as PILImage
@@ -79,7 +80,7 @@ NAME_TO_SYMBOL = {
     "chromium": "Cr", "manganese": "Mn", "iron": "Fe", "cobalt": "Co",
     "nickel": "Ni", "copper": "Cu", "zinc": "Zn", "zirconium": "Zr",
     "niobium": "Nb", "molybdenum": "Mo", "tin": "Sn", "tungsten": "W",
-    "platinum": "Pt", "gold": "Au", "lead": "Pb",
+    "platinum": "Pt", "gold": "Au", "lead": "Pb", "barium": "Ba",
 }
 
 # Symbol -> (primary line label, primary energy keV, optional secondary text).
@@ -101,12 +102,15 @@ XRAY_LINES = {
     "Cr": ("K\u03b1", 5.415, ""),
     "Mn": ("K\u03b1", 5.899, ""),
     "Fe": ("K\u03b1", 6.404, ""),
+    "Co": ("K\u03b1", 6.930, ""),
     "Ni": ("K\u03b1", 7.478, ""),
     "Cu": ("K\u03b1", 8.048, ""),
     "Zn": ("K\u03b1", 8.639, ""),
     "Zr": ("L\u03b1", 2.042, ""),
+    "Nb": ("L\u03b1", 2.166, ""),
     "Mo": ("L\u03b1", 2.293, ""),
     "Sn": ("L\u03b1", 3.444, ""),
+    "Ba": ("L\u03b1", 4.466, ""),
     "W":  ("M\u03b1 / L\u03b1", 1.775, "L\u03b1 ~8.40"),
     "Pt": ("M\u03b1", 2.051, ""),
     "Au": ("M\u03b1 / L\u03b1", 2.123, "L\u03b1 ~9.71"),
@@ -145,11 +149,17 @@ DEJAVU_CANDIDATES = [
 
 
 def register_unicode_font():
-    """Register a font that contains the micro sign; fall back to Helvetica."""
+    """Register a font that contains Greek and micro signs; fall back to Helvetica."""
     for path in DEJAVU_CANDIDATES:
         if os.path.exists(path):
             pdfmetrics.registerFont(TTFont("DejaVu", path))
             return "DejaVu"
+    # macOS fallback with Greek/micro glyphs
+    for path in ("/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+                 "/Library/Fonts/Arial Unicode.ttf"):
+        if os.path.exists(path):
+            pdfmetrics.registerFont(TTFont("UnicodeSans", path))
+            return "UnicodeSans"
     return "Helvetica"
 
 
@@ -217,7 +227,8 @@ def discover_files(input_dir, verbose=False):
 # --------------------------------------------------------------------------- #
 
 def _lum(path):
-    return np.asarray(PILImage.open(path).convert("RGB")).astype(float).sum(axis=2)
+    with PILImage.open(path) as im:
+        return np.asarray(im.convert("RGB"), dtype=np.float32).sum(axis=2)
 
 
 def detect_frame(map_paths):
@@ -226,16 +237,25 @@ def detect_frame(map_paths):
     Returns (left, top, right, bottom) suitable for PIL.crop.
     """
     union = None
+    ref_shape = None
     for p in map_paths:
         b = _lum(p)
-        b[b.shape[0] - 70:, :] = 0          # mask the bottom info banner
+        if ref_shape is None:
+            ref_shape = b.shape
+        elif b.shape != ref_shape:
+            # Skip maps with mismatched dimensions for frame detection rather than crashing
+            continue
+        banner_h = min(70, max(0, b.shape[0] // 8))
+        if banner_h > 0:
+            b[b.shape[0] - banner_h:, :] = 0          # mask the bottom info banner
         union = b if union is None else np.maximum(union, b)
     mask = union > 25
     rows = np.where(mask.sum(axis=1) > 4)[0]
     cols = np.where(mask.sum(axis=0) > 4)[0]
     if len(rows) == 0 or len(cols) == 0:    # fallback: whole image minus banner
         h, w = union.shape
-        return (0, 0, w, h - 70)
+        banner_h = min(70, max(0, h // 8))
+        return (0, 0, w, max(1, h - banner_h))
     return (int(cols.min()), int(rows.min()), int(cols.max()) + 1, int(rows.max()) + 1)
 
 
@@ -244,7 +264,11 @@ def coverage_stats(maps, box):
     left, top, right, bottom = box
     out = []
     for sym, name, w, h, path in maps:
-        b = _lum(path)[top:bottom, left:right]
+        lum = _lum(path)
+        ih, iw = lum.shape
+        b = lum[min(top, ih):min(bottom, ih), min(left, iw):min(right, iw)]
+        if b.size == 0:
+            b = lum
         out.append({
             "symbol": sym, "name": name,
             "res": f"{w}\u00d7{h}" if w else "\u2014",
@@ -312,24 +336,25 @@ def build_pdf(out_path, sem, spectrum, maps, stats, params, font):
     H1 = ParagraphStyle('H1', parent=styles['Title'], fontName='Helvetica-Bold', fontSize=20, textColor=DARK, spaceAfter=2, leading=23)
     SUB = ParagraphStyle('SUB', parent=styles['Normal'], fontSize=10.5, textColor=GREY, spaceAfter=2)
     H2 = ParagraphStyle('H2', parent=styles['Heading2'], fontName='Helvetica-Bold', fontSize=13, textColor=ACCENT, spaceBefore=10, spaceAfter=5)
-    BODY = ParagraphStyle('BODY', parent=styles['Normal'], fontSize=9.7, textColor=DARK, leading=13.5, spaceAfter=5)
+    BODY = ParagraphStyle('BODY', parent=styles['Normal'], fontName=font, fontSize=9.7, textColor=DARK, leading=13.5, spaceAfter=5)
     CAP = ParagraphStyle('CAP', parent=styles['Normal'], fontName='Helvetica-Oblique', fontSize=8.3, textColor=GREY, leading=11, spaceBefore=3, alignment=TA_CENTER)
     BULLET = ParagraphStyle('BULLET', parent=BODY, leftIndent=12, spaceAfter=3)
-    TINY = ParagraphStyle('TINY', parent=styles['Normal'], fontName='Helvetica-Oblique', fontSize=7.8, textColor=GREY, leading=10)
+    TINY = ParagraphStyle('TINY', parent=styles['Normal'], fontName=font, fontSize=7.8, textColor=GREY, leading=10)
     PC = ParagraphStyle('PC', parent=styles['Normal'], fontName=font, fontSize=8.5, textColor=DARK)
 
     usable = letter[0] - 2 * 0.7 * inch
 
     def fit(path, maxw):
-        iw, ih = PILImage.open(path).size
+        with PILImage.open(path) as im:
+            iw, ih = im.size
         return Image(path, width=maxw, height=maxw * ih / iw)
 
     story = []
 
     # --- header ---
-    sample = params.get("sample", "(sample)")
-    field = params.get("field_label", "")
-    date = params.get("date", "")
+    sample = _xml_escape(str(params.get("sample", "(sample)")))
+    field = _xml_escape(str(params.get("field_label", "")))
+    date = _xml_escape(str(params.get("date", "")))
     line = f"Sample: <b>{sample}</b>"
     if field:
         line += f" &nbsp;|&nbsp; {field}"
@@ -361,10 +386,10 @@ def build_pdf(out_path, sem, spectrum, maps, stats, params, font):
     elems = ", ".join(s["symbol"] for s in stats) if stats else "\u2014"
     story.append(Paragraph("Acquisition Parameters", H2))
     rows = [
-        ["Magnification", params.get("magnification", "\u2014"), "Accel. voltage (HV)", params.get("hv", "\u2014")],
-        ["Field width (FW)", Paragraph(params.get("field_width", "\u2014"), PC), "Working distance (WD)", params.get("wd", "\u2014")],
-        ["Scale bar", Paragraph(params.get("scale_bar", "\u2014"), PC), "Chamber vacuum", params.get("vacuum", "\u2014")],
-        ["Detector", params.get("detector", "Mixed SE/BSE"), "Acquisition mode", "EDX map"],
+        ["Magnification", str(params.get("magnification", "\u2014")), "Accel. voltage (HV)", str(params.get("hv", "\u2014"))],
+        ["Field width (FW)", Paragraph(_xml_escape(str(params.get("field_width", "\u2014"))), PC), "Working distance (WD)", str(params.get("wd", "\u2014"))],
+        ["Scale bar", Paragraph(_xml_escape(str(params.get("scale_bar", "\u2014"))), PC), "Chamber vacuum", str(params.get("vacuum", "\u2014"))],
+        ["Detector", str(params.get("detector", "Mixed SE/BSE")), "Acquisition mode", "EDX map"],
         ["Map resolution", res + " points", "Mapped elements", elems],
     ]
     pt = Table(rows, colWidths=[1.35 * inch, 1.55 * inch, 1.55 * inch, 1.55 * inch])
@@ -403,7 +428,7 @@ def build_pdf(out_path, sem, spectrum, maps, stats, params, font):
         prows.append([f"{sym} ({s['name'].lower()})", line_lbl, ene, f"{s['lit']:.0f}%"])
     ptab = Table(prows, colWidths=[1.6 * inch, 1.1 * inch, 2.0 * inch, 1.0 * inch])
     ptab.setStyle(TableStyle([
-        ('FONT', (0, 0), (-1, 0), 'Helvetica-Bold', 8.6), ('FONT', (0, 1), (-1, -1), 'Helvetica', 8.6),
+        ('FONT', (0, 0), (-1, 0), 'Helvetica-Bold', 8.6), ('FONT', (0, 1), (-1, -1), font, 8.6),
         ('BACKGROUND', (0, 0), (-1, 0), ACCENT), ('TEXTCOLOR', (0, 0), (-1, 0), colors.white),
         ('ROWBACKGROUNDS', (0, 1), (-1, -1), [colors.white, LIGHT]), ('TEXTCOLOR', (0, 1), (-1, -1), DARK),
         ('GRID', (0, 0), (-1, -1), 0.5, colors.HexColor("#d4dde1")),
@@ -425,7 +450,9 @@ def build_pdf(out_path, sem, spectrum, maps, stats, params, font):
 
         def cell(s):
             col = ELEMENT_SWATCH.get(s["symbol"], "#7a7a7a")
-            lab = Paragraph(f'<font color="{col}"><b>&#9632;</b></font> &nbsp;<b>{s["name"]} ({s["symbol"]})</b>',
+            nm = _xml_escape(str(s["name"]))
+            sy = _xml_escape(str(s["symbol"]))
+            lab = Paragraph(f'<font color="{col}"><b>&#9632;</b></font> &nbsp;<b>{nm} ({sy})</b>',
                             ParagraphStyle('ml', parent=BODY, fontSize=9.5, spaceAfter=2))
             return [lab, fit(s["crop"], mapw)]
 
@@ -473,7 +500,7 @@ def build_pdf(out_path, sem, spectrum, maps, stats, params, font):
     if obs:
         story.append(Paragraph("Observations", H2))
         for t in obs:
-            story.append(Paragraph("\u2022 " + t, BULLET))
+            story.append(Paragraph("\u2022 " + _xml_escape(str(t)), BULLET))
 
     # --- footer ---
     story.append(Spacer(1, 3))
@@ -546,17 +573,23 @@ def main():
     print(f"Detected map frame (l,t,r,b): {box}")
     stats = coverage_stats(maps, box)
 
-    # crop each map to the frame into a temp dir next to the output
+    # crop each map to the frame into an auto-cleaned temporary directory
     out_path = args.output or os.path.join(args.input, "SEM_EDX_summary.pdf")
-    tmpdir = os.path.join(os.path.dirname(os.path.abspath(out_path)), "_map_crops")
-    os.makedirs(tmpdir, exist_ok=True)
-    for s, (sym, name, w, h, path) in zip(stats, maps):
-        crop_path = os.path.join(tmpdir, f"crop_{sym}.png")
-        PILImage.open(path).convert("RGB").crop(box).save(crop_path)
-        s["crop"] = crop_path
-
     font = register_unicode_font()
-    build_pdf(out_path, sem, spectrum, maps, stats, params, font)
+    with tempfile.TemporaryDirectory(prefix="sem_edx_crops_") as tmpdir:
+        for i, (s, (sym, name, w, h, path)) in enumerate(zip(stats, maps)):
+            crop_path = os.path.join(tmpdir, f"crop_{i}_{sym}.png")
+            with PILImage.open(path) as im:
+                rgb = im.convert("RGB")
+                iw, ih = rgb.size
+                l, t, r, b = box
+                cbox = (min(l, iw), min(t, ih), min(r, iw), min(b, ih))
+                if cbox[2] <= cbox[0] or cbox[3] <= cbox[1]:
+                    cbox = (0, 0, iw, ih)
+                rgb.crop(cbox).save(crop_path)
+            s["crop"] = crop_path
+
+        build_pdf(out_path, sem, spectrum, maps, stats, params, font)
     print(f"Wrote {out_path}")
 
 

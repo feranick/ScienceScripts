@@ -1,9 +1,20 @@
 import os
-import glob
 import pandas as pd
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 import xml.etree.ElementTree as ET
+
+
+def _xrdml_ns(root):
+    if root.tag.startswith('{'):
+        return {'x': root.tag[1:root.tag.index('}')]}
+    return {}
+
+
+def _xrdml_find(el, path, ns):
+    if ns:
+        return el.find(path, ns)
+    return el.find(path.replace('x:', ''))
 
 # ==========================================
 # PARSING ENGINE CORE LOGIC
@@ -36,23 +47,23 @@ def process_xrd_data(input_file, output_file):
         try:
             tree = ET.parse(input_file)
             root = tree.getroot()
-            ns = {'x': 'http://www.xrdml.com/XRDMeasurement/2.2'}
+            ns = _xrdml_ns(root)
             
-            counts_el = root.find('.//x:counts', ns)
+            counts_el = _xrdml_find(root, './/x:counts', ns)
             if counts_el is None or not counts_el.text:
                 return False, "Missing counts elements."
             counts = [float(c) for c in counts_el.text.split()]
             
-            pos_el = root.find('.//x:positions[@axis="2Theta"]', ns)
+            pos_el = _xrdml_find(root, './/x:positions[@axis="2Theta"]', ns)
             if pos_el is None:
                 return False, "Missing angular positions maps."
                 
-            list_pos = pos_el.find('x:listPosition', ns)
+            list_pos = _xrdml_find(pos_el, 'x:listPosition', ns)
             if list_pos is not None and list_pos.text:
                 angles = [float(a) for a in list_pos.text.split()]
             else:
-                start_el = pos_el.find('x:startPosition', ns)
-                end_el = pos_el.find('x:endPosition', ns)
+                start_el = _xrdml_find(pos_el, 'x:startPosition', ns)
+                end_el = _xrdml_find(pos_el, 'x:endPosition', ns)
                 if start_el is not None and end_el is not None:
                     start_val, end_val = float(start_el.text), float(end_el.text)
                     n = len(counts)
@@ -95,22 +106,22 @@ def extract_experimental_parameters(input_file):
         try:
             tree = ET.parse(input_file)
             root = tree.getroot()
-            ns = {'x': 'http://www.xrdml.com/XRDMeasurement/2.2'}
+            ns = _xrdml_ns(root)
             
-            s_id = root.find('.//x:sample/x:id', ns)
+            s_id = _xrdml_find(root, './/x:sample/x:id', ns)
             if s_id is not None: parameters['Sample ID'] = s_id.text
-            anode = root.find('.//x:anodeMaterial', ns)
+            anode = _xrdml_find(root, './/x:anodeMaterial', ns)
             if anode is not None: parameters['Anode Material'] = anode.text
-            wl = root.find('.//x:kAlpha1', ns)
+            wl = _xrdml_find(root, './/x:kAlpha1', ns)
             if wl is not None: parameters['K-Alpha1 Wavelength (Å)'] = wl.text
-            kv = root.find('.//x:tension', ns)
+            kv = _xrdml_find(root, './/x:tension', ns)
             if kv is not None: parameters['Generator Voltage (kV)'] = f"{kv.text} {kv.attrib.get('unit','kV')}"
-            ma = root.find('.//x:current', ns)
+            ma = _xrdml_find(root, './/x:current', ns)
             if ma is not None: parameters['Tube Current (mA)'] = f"{ma.text} {ma.attrib.get('unit','mA')}"
-            dt = root.find('.//x:startTimeStamp', ns)
+            dt = _xrdml_find(root, './/x:startTimeStamp', ns)
             if dt is not None: parameters['Scan Date/Time'] = dt.text
-            start_p = root.find('.//x:positions[@axis="2Theta"]/x:startPosition', ns)
-            end_p = root.find('.//x:positions[@axis="2Theta"]/x:endPosition', ns)
+            start_p = _xrdml_find(root, './/x:positions[@axis="2Theta"]/x:startPosition', ns)
+            end_p = _xrdml_find(root, './/x:positions[@axis="2Theta"]/x:endPosition', ns)
             if start_p is not None and end_p is not None: parameters['Scan Range (2θ)'] = f"{start_p.text} to {end_p.text}"
         except Exception: pass
             
@@ -187,7 +198,7 @@ class XRDConverterGUI:
     def browse_file(self):
         filename = filedialog.askopenfilename(
             title="Open XRD Track Target",
-            filetypes=[("XRD Data Configurations", "*.csv;*.xrdml"), ("CSV Formats", "*.csv"), ("Native XRDML Xml", "*.xrdml"), ("All Files", "*.*")]
+            filetypes=[("XRD Data Configurations", ("*.csv", "*.xrdml")), ("CSV Formats", "*.csv"), ("Native XRDML Xml", "*.xrdml"), ("All Files", "*.*")]
         )
         if filename: self.file_path_var.set(filename)
 
@@ -229,10 +240,12 @@ class XRDConverterGUI:
             messagebox.showerror("Validation Boundary Check Failure", "Verify search folder directories path correctness.")
             return
 
-        files = []
-        for ext in ["*.csv", "*.xrdml", "*.CSV", "*.XRDML"]:
-            files.extend(glob.glob(os.path.join(folder_path, ext)))
-        files = list(set(files))
+        files = sorted(
+            entry.path for entry in os.scandir(folder_path)
+            if entry.is_file()
+            and os.path.splitext(entry.name)[1].lower() in ('.csv', '.xrdml')
+            and not entry.name.startswith('clean_')
+        )
 
         if not files:
             messagebox.showwarning("Empty Target", "No matching index formats encountered.")
@@ -242,12 +255,20 @@ class XRDConverterGUI:
         os.makedirs(output_folder, exist_ok=True)
 
         success_count = 0
+        errors = []
         for f in files:
             b_name = os.path.splitext(os.path.basename(f))[0]
             out = os.path.join(output_folder, f"clean_{b_name}.csv")
-            if process_xrd_data(f, out)[0]: success_count += 1
+            ok, err = process_xrd_data(f, out)
+            if ok:
+                success_count += 1
+            else:
+                errors.append(f"{os.path.basename(f)}: {err}")
 
-        messagebox.showinfo("Processing Cycle Finish", f"Successfully structured {success_count} / {len(files)} records.\nLocation: {output_folder}")
+        summary = f"Successfully structured {success_count} / {len(files)} records.\nLocation: {output_folder}"
+        if errors:
+            summary += "\n\nFailed:\n" + "\n".join(errors[:10])
+        messagebox.showinfo("Processing Cycle Finish", summary)
 
 if __name__ == "__main__":
     root = tk.Tk()

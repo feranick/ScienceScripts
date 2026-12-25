@@ -856,33 +856,37 @@ def load_xrd_data(file_path):
         try:
             tree = ET.parse(file_path)
             root = tree.getroot()
-            ns = {'x': 'http://www.xrdml.com/XRDMeasurement/2.2'}
-            
-            s_id = root.find('.//x:sample/x:id', ns)
+            ns = {'x': root.tag[1:root.tag.index('}')]} if root.tag.startswith('{') else {}
+            def _find(el, path):
+                return el.find(path, ns) if ns else el.find(path.replace('x:', ''))
+
+            s_id = _find(root, './/x:sample/x:id')
             if s_id is not None and s_id.text:
                 sample_id = s_id.text
                 
-            counts_el = root.find('.//x:counts', ns)
+            counts_el = _find(root, './/x:counts')
             if counts_el is None or not counts_el.text:
                 raise ValueError("No intensity counts data blocks located.")
             counts = [float(c) for c in counts_el.text.split()]
             
-            pos_el = root.find('.//x:positions[@axis="2Theta"]', ns)
+            pos_el = _find(root, './/x:positions[@axis="2Theta"]')
             if pos_el is None:
                 raise ValueError("No 2Theta scanning positions found.")
                 
-            list_pos = pos_el.find('x:listPosition', ns)
+            list_pos = _find(pos_el, 'x:listPosition')
             if list_pos is not None and list_pos.text:
                 angles = [float(a) for a in list_pos.text.split()]
             else:
-                start_el = pos_el.find('x:startPosition', ns)
-                end_el = pos_el.find('x:endPosition', ns)
+                start_el = _find(pos_el, 'x:startPosition')
+                end_el = _find(pos_el, 'x:endPosition')
                 if start_el is not None and end_el is not None:
                     start_val, end_val = float(start_el.text), float(end_el.text)
                     angles = np.linspace(start_val, end_val, len(counts))
                 else:
                     raise ValueError("Unable to determine coordinate limits bounds.")
             
+            if len(angles) != len(counts):
+                raise ValueError(f"Position/count length mismatch: {len(angles)} vs {len(counts)}.")
             return np.array(angles), np.array(counts), sample_id
         except Exception as e:
             raise ValueError(f"XML Tree processing exception: {e}")
@@ -1114,6 +1118,8 @@ class XRDPlotterGUI:
         ttk.Separator(mf, orient="horizontal").pack(fill="x", pady=4)
         ttk.Button(mf, text="🗂️ Search COD online (needs a db3 index)…",
                    command=self.cod_open).pack(fill="x", pady=2)
+        ttk.Button(mf, text="🎯 Match COD db3 Search Hits",
+                   command=self._cod_match_db3_hits).pack(fill="x", pady=2)
 
         ttk.Separator(mf, orient="horizontal").pack(fill="x", pady=4)
         ttk.Label(mf, text="Materials Project (online)", font=("Helvetica", 8, "bold")).pack(anchor="w")
@@ -1134,7 +1140,7 @@ class XRDPlotterGUI:
         self.mp_mode_var = tk.StringVar(value="off")
         ttk.Radiobutton(mp_mode_row, text="Off", value="off", variable=self.mp_mode_var,
                         command=self.db_refresh).pack(side="left")
-        ttk.Radiobutton(mp_mode_row, text="Include in search", value="on", variable=self.mp_mode_var,
+        ttk.Radiobutton(mp_mode_row, text="Include in search", value="online", variable=self.mp_mode_var,
                         command=self.db_refresh).pack(side="left", padx=(6, 0))
         ttk.Button(mf, text="🎯 MP Search/Match by Peaks",
                    command=lambda: self.execute_database_search(mode="peaks")).pack(fill="x", pady=2)
@@ -1323,12 +1329,13 @@ class XRDPlotterGUI:
                 cb = ttk.Checkbutton(row_frame, text=data['label'], variable=self.target_checkbox_vars[key])
                 cb.pack(side="left", anchor="w")
             else:
-                if key.startswith("__ref_rruff_"):
-                    url = rruff_url(data.get('rruff_name'), data.get('rruff_id'), data.get('rruff_url'))
-                elif key.startswith("__ref_cod_"):
-                    url = data.get('rruff_url')  # COD page URL stored here
-                else:
-                    url = None
+                url = None
+                if key.startswith("__ref_"):
+                    url = data.get('rruff_url')
+                    if not url and key.startswith("__ref_rruff_"):
+                        url = rruff_url(data.get('rruff_name'), data.get('rruff_id'))
+                    elif not url and key.startswith("__ref_cod_"):
+                        url = cod_url(data.get('rruff_id'))
                 if url:
                     lbl = ttk.Label(row_frame, text=data['label'], font=("Helvetica", 9, "underline"),
                                     foreground="#0d6efd", cursor="hand2")
@@ -1596,6 +1603,8 @@ class XRDPlotterGUI:
         self.ax.clear()
         self.configure_axis_labels()
         self.cursor_line = None
+        self._peakid_annot = None
+        self._peakid_last = None
         # ax.clear() detached every artist; rebuild the tracking lists from scratch
         # so they don't accumulate stale references across replots.
         self.fitted_curves_artists = []
@@ -1807,12 +1816,14 @@ class XRDPlotterGUI:
             label_base = self.active_datasets[key]['label']
             
             p0 = []; bounds_min = []; bounds_max = []
+            max_y = max(float(np.max(y_data)), 1e-6) if len(y_data) else 1.0
+            amp_upper = max(max_y * 2.0, 1e-3)
             for g_x in self.peak_guesses:
                 idx = np.argmin(np.abs(x_data - g_x))
-                amp_guess = float(y_data[idx])
+                amp_guess = min(max(float(y_data[idx]), 1e-6), amp_upper * 0.99)
                 p0.extend([amp_guess, g_x, 0.08])
                 bounds_min.extend([0.0, g_x - 0.4, 0.005])
-                bounds_max.extend([float(np.max(y_data)) * 2.0, g_x + 0.4, 1.5])
+                bounds_max.extend([amp_upper, g_x + 0.4, 1.5])
 
             try:
                 p_opt, _ = curve_fit(multi_gaussian_composite, x_data, y_data, p0=p0, bounds=(bounds_min, bounds_max))
@@ -1835,7 +1846,9 @@ class XRDPlotterGUI:
             except Exception as e:
                 fit_errors.append(f"{label_base}: {e}")
                 
-        self.ax.legend(loc="upper right", frameon=True, fontsize=8); self.canvas.draw()
+        self.ax.legend(loc="upper right", frameon=True, fontsize=8)
+        self.refresh_checkbox_targets_panel()
+        self.canvas.draw()
         if fit_errors: messagebox.showerror("Fitting Errors Encountered", "\n".join(fit_errors))
 
     def select_and_plot_files(self):
@@ -2346,6 +2359,9 @@ class XRDPlotterGUI:
             src = (lib['entries'][0].get('source') if lib['entries'] else '') or 'Library'
             out.append({'key': f'lib-{i}', 'label': f"{src} — {lib['name']}", 'kind': 'lib',
                         'count': len(lib['entries']), 'entries': lib['entries'], 'lib_index': i})
+        if self.cod_db3_path:
+            out.append({'key': 'cod-db3', 'label': f"COD db3 — {os.path.basename(self.cod_db3_path)}",
+                        'kind': 'db3', 'count': 0, 'entries': None})
         if self.mp_mode_var.get() == 'online':
             out.append({'key': 'mp-online', 'label': 'Materials Project (online)', 'kind': 'online',
                         'count': 0, 'entries': None})
@@ -2438,12 +2454,28 @@ class XRDPlotterGUI:
 
         for s in sources:
             if s['kind'] == 'online':
-                continue                      # handled asynchronously below
+                continue                      # handled via Materials Project button
+            if s['kind'] == 'db3':
+                try:
+                    db3_hits = cod_db3_search(self.cod_db3_path, query, limit=max(1, 400 - len(self.db_hits)))
+                except Exception as e:
+                    self.db_update_status(f"COD db3 search failed: {e}")
+                    db3_hits = []
+                self.cod_search_hits = db3_hits
+                for h in db3_hits:
+                    self.db_hits.append({'kind': 'db3', 'tag': 'COD·db3', 'rec': h})
+                    if len(self.db_hits) >= 400:
+                        break
+                if len(self.db_hits) >= 400:
+                    break
+                continue
             for e in s['entries']:
                 if q and q not in self._db_haystack(s['kind'], e):
                     continue
                 self.db_hits.append({'kind': s['kind'], 'tag': self._db_tag(s['kind'], e),
                                      'rec': e})
+                if len(self.db_hits) >= 400:
+                    break
             if len(self.db_hits) >= 400:
                 break
 
@@ -2492,15 +2524,18 @@ class XRDPlotterGUI:
             self.db_update_status("Select a search result first.")
             return
         rec, kind = h['rec'], h['kind']
+        if kind == 'db3':
+            self._db_overlay_cod_db3(rec)
+            return
         if kind == 'lib':
             hit = dict(rec)
             hit.setdefault('lib_path', rec.get('lib_path'))
             self.cod_search_hits = [hit]
-            self.rod_results_list_index = 0
             try:
                 x, y = self._cod_entry_xy(hit)
-                label = f"COD: {rec.get('name')} ({rec.get('id')})"
-                url = rec.get('url') or cod_url(rec.get('id'))
+                src_lbl = rec.get('source') or 'COD'
+                label = f"{src_lbl}: {rec.get('name')} ({rec.get('id')})"
+                url = rec.get('url') or (cod_url(rec.get('id')) if src_lbl.upper() == 'COD' else None)
             except Exception as e:                           # noqa: BLE001
                 self.db_update_status(f"Could not read that reference — {e}")
                 return
@@ -2518,9 +2553,45 @@ class XRDPlotterGUI:
             return
         self.save_to_history()
         self._rruff_add_reference(x, y, label, f"__ref_rruff_{rec.get('name')}_{rec.get('id')}",
-                            name=rec.get('name'), rid=rec.get('id'))
+                            name=rec.get('name'), rid=rec.get('id'), url=rec.get('url'))
         self.replot_and_refresh_canvas()
         self.db_update_status(f"Overlaid {rec.get('name')}.")
+
+    def _db_overlay_cod_db3(self, hit):
+        """Fetch CIF + simulate pattern for a COD db3 search hit."""
+        if not PYMATGEN_AVAILABLE:
+            messagebox.showinfo("pymatgen Required",
+                                "Live COD overlays simulate the pattern from the CIF.\n"
+                                "Install it with:\n\npip install pymatgen")
+            return
+        xmin, xmax = self.ax.get_xlim()
+        if xmin >= xmax or xmin < 0:
+            xmin, xmax = 5.0, 90.0
+        self.db_update_status(f"COD db3: fetching + simulating {hit['name']} ({hit['id']}) …")
+        self._busy_open("Fetching COD pattern", 1)
+
+        def worker():
+            try:
+                cif = cod_fetch_cif(hit['id'])
+                x, y, _pk = cod_pattern_from_cif(cif, "CuKa", xmin, xmax)
+                res = [(0, hit, x, y)]
+            except Exception as e:
+                res = [(0, hit, None, str(e))]
+            self.root.after(0, lambda: (self._busy_close(), self._cod_finish_live_overlay(res)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _cod_match_db3_hits(self):
+        if not self.cod_db3_path:
+            messagebox.showinfo("No COD db3 Index",
+                                "Load a Profex cod-*.db3 index first via 'Search COD online'.")
+            return
+        prev_src = self.cod_source
+        self.cod_source = 'db3'
+        try:
+            self.cod_match_by_peaks()
+        finally:
+            self.cod_source = prev_src
 
     def db_match_by_peaks(self):
         """Rank every enabled source against the marked peaks in one pass."""
@@ -2561,9 +2632,11 @@ class XRDPlotterGUI:
         no_inten = 0
 
         scored, scanned = [], 0
-        for s in sources:
-            if s['kind'] == 'online':
-                continue                       # bounded online scan stays separate
+        offline_sources = [s for s in sources if s['kind'] not in ('online', 'db3')]
+        if not offline_sources and any(s['kind'] == 'db3' for s in sources):
+            self._cod_match_db3_hits()
+            return
+        for s in offline_sources:
             for e in s['entries']:
                 if q and q not in self._db_haystack(s['kind'], e):
                     continue
@@ -2942,6 +3015,7 @@ class XRDPlotterGUI:
             return
         self.cod_db3_path = path
         self.cod_source = 'db3'
+        self.db_refresh()
         note = "" if PYMATGEN_AVAILABLE else "  (install pymatgen to overlay live patterns)"
         self.cod_status_var.set(f"COD db3: {n:,} entries. Search, then Overlay to fetch + simulate.{note}")
 
@@ -3259,7 +3333,8 @@ class XRDPlotterGUI:
     def clear_canvas(self):
         if self.active_datasets:
             self.save_to_history() 
-        self.active_datasets.clear(); self.clear_fitted_artists(); self.cursor_line = None  
+        self.active_datasets.clear(); self.clear_fitted_artists(); self.cursor_line = None
+        self._peakid_annot = None; self._peakid_last = None
         self.ax.clear(); self.configure_axis_labels(); self.refresh_checkbox_targets_panel(); self.canvas.draw()
         self.fitting_mode_active = False; self.normalization_mode_active = False
         self.btn_fit_toggle.config(text="🎯 Peak Selection: OFF"); self.btn_normalize_toggle.config(text="⚖️ Normalize to Peak"); self.btn_run_fit.config(state="disabled")

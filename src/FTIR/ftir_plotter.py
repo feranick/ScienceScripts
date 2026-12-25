@@ -431,36 +431,58 @@ _ASDF_DIF = {'%': '0', 'J': '1', 'K': '2', 'L': '3', 'M': '4', 'N': '5',
              'o': '-6', 'p': '-7', 'q': '-8', 'r': '-9'}
 _ASDF_DUP = {'S': '1', 'T': '2', 'U': '3', 'V': '4', 'W': '5', 'X': '6',
              'Y': '7', 'Z': '8', 's': '9'}
+_AFFN_NUM = re.compile(r'^[+-]?(?:\d+\.?\d*|\.\d+)(?:[EeDd][+-]?\d+)?$')
 
 
-def _asdf_tokenize(line):
+def _asdf_tokenize(line, has_asdf=True):
     """Splits a JCAMP data line into (kind, text) tokens.
     kind is 'num' (AFFN/PAC), 'dif' or 'dup'."""
-    toks, cur, kind = [], '', None
+    if not has_asdf:
+        raw_parts = [p for p in re.split(r'[\s,;]+', line.strip()) if p]
+        if raw_parts and all(_AFFN_NUM.match(p) for p in raw_parts):
+            return [('num', p.replace('D', 'E').replace('d', 'e')) for p in raw_parts]
+
+    toks, cur, kind, from_asdf = [], '', None, False
+    n = len(line)
 
     def flush():
-        nonlocal cur, kind
+        nonlocal cur, kind, from_asdf
         if cur not in ('', '-', '+'):
             toks.append((kind or 'num', cur))
-        cur, kind = '', None
+        cur, kind, from_asdf = '', None, False
 
-    for ch in line:
+    i = 0
+    while i < n:
+        ch = line[i]
+        # Scientific notation inside an AFFN token must be checked before _ASDF_SQZ
+        # (since 'E' and 'e' are also SQZ digits).
+        if (not from_asdf and ch in 'eEdD' and cur
+                and (cur[-1].isdigit() or cur[-1] == '.')):
+            nxt = line[i + 1] if i + 1 < n else ''
+            nxt2 = line[i + 2] if i + 2 < n else ''
+            if (nxt in '+-' and nxt2.isdigit()) or ('.' in cur and nxt.isdigit() and not has_asdf):
+                cur += 'E'
+                if nxt in '+-':
+                    cur += nxt
+                    i += 2
+                    continue
+                i += 1
+                continue
         if ch in _ASDF_SQZ:
-            flush(); cur, kind = _ASDF_SQZ[ch], 'num'
+            flush(); cur, kind, from_asdf = _ASDF_SQZ[ch], 'num', True
         elif ch in _ASDF_DIF:
-            flush(); cur, kind = _ASDF_DIF[ch], 'dif'
+            flush(); cur, kind, from_asdf = _ASDF_DIF[ch], 'dif', True
         elif ch in _ASDF_DUP:
-            flush(); cur, kind = _ASDF_DUP[ch], 'dup'
+            flush(); cur, kind, from_asdf = _ASDF_DUP[ch], 'dup', True
         elif ch in '+-':
-            flush(); cur, kind = ('' if ch == '+' else '-'), 'num'
+            flush(); cur, kind, from_asdf = ('' if ch == '+' else '-'), 'num', False
         elif ch.isdigit() or ch == '.':
             if kind is None:
                 kind = 'num'
             cur += ch
-        elif ch in 'eE' and cur and (cur[-1].isdigit() or cur[-1] == '.'):
-            cur += ch                      # exponent inside an AFFN number
         else:
             flush()
+        i += 1
     flush()
     return toks
 
@@ -517,7 +539,7 @@ def parse_jcamp_dx(text):
 
     def _num(k, default=None):
         try:
-            return float(str(header[k]).replace('D', 'E'))
+            return float(str(header[k]).replace('D', 'E').replace('d', 'e'))
         except (KeyError, ValueError, TypeError):
             return default
 
@@ -525,7 +547,7 @@ def parse_jcamp_dx(text):
     yfactor = _num('YFACTOR', 1.0) or 1.0
     kind, form = block
 
-    if kind == 'XYPOINTS' or 'XY..XY' in form:
+    if kind in ('XYPOINTS', 'PEAK TABLE', 'DATA TABLE') or 'XY..XY' in form:
         nums = [float(t.replace('D', 'E').replace('d', 'e'))
                 for t in re.findall(r'[-+]?\d*\.?\d+(?:[EeDd][-+]?\d+)?',
                                     " ".join(data_lines))]
@@ -536,13 +558,14 @@ def parse_jcamp_dx(text):
         arr = np.asarray(nums, dtype=float).reshape(-1, 2)
         x, y = arr[:, 0] * xfactor, arr[:, 1] * yfactor
     else:
+        has_asdf = any(re.search(r'[@A-CF-Za-cf-z%]', ln) for ln in data_lines)
         ys, prev_dif = [], False
         for raw in data_lines:
-            toks = _asdf_tokenize(raw)
+            toks = _asdf_tokenize(raw, has_asdf=has_asdf)
             if not toks:
                 continue
             line_ys, ended_dif = _asdf_expand(toks[1:])   # toks[0] is the abscissa
-            if prev_dif and ys and line_ys and abs(line_ys[0] - ys[-1]) < 1e-9:
+            if prev_dif and ys and line_ys and abs(line_ys[0] - ys[-1]) <= max(1e-6, 1e-4 * abs(ys[-1])):
                 line_ys = line_ys[1:]      # DIF Y-check value, not a data point
             ys.extend(line_ys)
             prev_dif = ended_dif
@@ -630,7 +653,12 @@ def _parse_two_column_text(text, base_id):
         label = f"RRUFF: {rruff_name}" + (f" ({rruff_id})" if rruff_id else "")
     else:
         label = base_id
-    return np.array(x_list), np.array(y_list), label
+    x = np.array(x_list, dtype=float)
+    y = np.array(y_list, dtype=float)
+    if x.size > 1:
+        order = np.argsort(x)
+        x, y = x[order], y[order]
+    return x, y, label
 
 
 # ==========================================
@@ -945,7 +973,14 @@ def nist_fetch_ir(sid, index=0, timeout=45, use_cache=True):
                 fh.write(text)
         except Exception:
             pass
-    return parse_jcamp_dx(text)
+    x, y, header = parse_jcamp_dx(text)
+    yunits = (header.get("YUNITS") or "").upper()
+    if "TRANSMIT" in yunits:
+        # Convert transmittance (0..1 or 0..100%) to absorbance so bands point upward
+        scale = 100.0 if (y.size and float(np.nanmax(y)) > 2.0) else 1.0
+        t = np.clip(y / scale, 1e-4, 1.0)
+        y = -np.log10(t)
+    return x, y, header
 
 
 # ==========================================
@@ -1185,7 +1220,7 @@ class FTIRPlotterGUI:
         self.nist_mode_var = tk.StringVar(value="off")
         ttk.Radiobutton(nist_mode_row, text="Off", value="off", variable=self.nist_mode_var,
                         command=self.db_refresh).pack(side="left")
-        ttk.Radiobutton(nist_mode_row, text="Include in search", value="on",
+        ttk.Radiobutton(nist_mode_row, text="Include in search", value="online",
                         variable=self.nist_mode_var, command=self.db_refresh).pack(side="left", padx=(6, 0))
         nist_field_row = ttk.Frame(mf)
         nist_field_row.pack(fill="x", pady=2)
@@ -1198,6 +1233,10 @@ class FTIRPlotterGUI:
         self.ent_nist_cap = ttk.Entry(nist_field_row, width=5)
         self.ent_nist_cap.insert(0, "25")
         self.ent_nist_cap.pack(side="left", padx=(3, 0))
+        self.btn_nist_online_match = ttk.Button(
+            mf, text="🎯 Match NIST Search Hits",
+            command=self.nist_match_by_peaks)
+        self.btn_nist_online_match.pack(fill="x", pady=2)
 
         ttk.Separator(mf, orient="horizontal").pack(fill="x", pady=4)
         ttk.Label(mf, text="SDBS (organic compounds)", font=("Helvetica", 8, "bold")).pack(anchor="w")
@@ -1218,7 +1257,7 @@ class FTIRPlotterGUI:
         self.lib_status_var = self.db_status_var
         self.nist_status_var = self.db_status_var
         self.btn_rruff_match = self.btn_db_match
-        self.btn_nist_match = self.btn_db_match
+        self.btn_nist_match = self.btn_nist_online_match
         self.rruff_results_list = self.db_results_list
         self.lib_results_list = self.db_results_list
         self.nist_results_list = self.db_results_list
@@ -1597,6 +1636,8 @@ class FTIRPlotterGUI:
         self.ax.clear()
         self.configure_axis_labels()
         self.cursor_line = None
+        self._peakid_annot = None
+        self._peakid_last = None
         self.fitted_curves_artists = []
         self.guess_lines_artists = []
         self.line_map = {}
@@ -1652,13 +1693,15 @@ class FTIRPlotterGUI:
             y_data = self.active_datasets[key]['intensities']
             label_base = self.active_datasets[key]['label']
             p0 = []; bounds_min = []; bounds_max = []
+            max_y = max(float(np.max(y_data)), 1e-6) if len(y_data) else 1.0
+            amp_upper = max(max_y * 2.0, 1e-3)
             for g_x in self.peak_guesses:
                 idx = np.argmin(np.abs(x_data - g_x))
-                amp_guess = float(y_data[idx])
+                amp_guess = min(max(float(y_data[idx]), 1e-6), amp_upper * 0.99)
                 # FTIR bands are typically a few to tens of cm-1 wide
                 p0.extend([amp_guess, g_x, 10.0])
                 bounds_min.extend([0.0, g_x - 25.0, 0.5])
-                bounds_max.extend([float(np.max(y_data)) * 2.0, g_x + 25.0, 200.0])
+                bounds_max.extend([amp_upper, g_x + 25.0, 200.0])
             try:
                 p_opt, _ = curve_fit(multi_gaussian_composite, x_data, y_data, p0=p0, bounds=(bounds_min, bounds_max))
                 y_fit_total = multi_gaussian_composite(x_data, *p_opt)
@@ -1677,7 +1720,9 @@ class FTIRPlotterGUI:
                 self.active_datasets[f"__fit_overall_composite_{key}"] = {'angles': x_data, 'intensities': y_fit_total, 'label': f"{label_base} Overall Fit"}
             except Exception as e:
                 fit_errors.append(f"{label_base}: {e}")
-        self.ax.legend(loc="upper right", frameon=True, fontsize=8); self.canvas.draw()
+        self.ax.legend(loc="upper right", frameon=True, fontsize=8)
+        self.refresh_checkbox_targets_panel()
+        self.canvas.draw()
         if fit_errors: messagebox.showerror("Fitting Errors Encountered", "\n".join(fit_errors))
 
     def select_and_plot_files(self):
@@ -2387,6 +2432,8 @@ class FTIRPlotterGUI:
                     continue
                 self.db_hits.append({'kind': s['kind'], 'tag': self._db_tag(s['kind'], e),
                                      'rec': e})
+                if len(self.db_hits) >= 400:
+                    break
             if len(self.db_hits) >= 400:
                 break
 
@@ -2396,10 +2443,14 @@ class FTIRPlotterGUI:
         if online and query:
             self.db_update_status("NIST: searching …")
             field = self.combo_nist_field.get() or "auto"
+            try:
+                cap = max(1, int(float(self.ent_nist_cap.get().strip())))
+            except ValueError:
+                cap = 25
 
             def worker():
                 try:
-                    hits = nist_search(query, field=field)
+                    hits = nist_search(query, field=field, limit=cap)
                 except Exception:                            # noqa: BLE001
                     hits = []
                 self.root.after(0, lambda: self._db_append_online(hits))
@@ -2407,6 +2458,7 @@ class FTIRPlotterGUI:
             threading.Thread(target=worker, daemon=True).start()
 
     def _db_append_online(self, hits):
+        self.nist_hits = list(hits)
         for h in hits:
             self.db_hits.append({'kind': 'online', 'tag': 'NIST', 'rec': h})
         self._db_render_hits()
@@ -2450,8 +2502,6 @@ class FTIRPlotterGUI:
         if kind == 'lib':
             hit = dict(rec)
             hit.setdefault('lib_path', rec.get('lib_path'))
-            self.nist_hits = [hit]
-            self.db_results_list_index = 0
             try:
                 x, y = self._lib_read_xy(hit)
                 label, url = self._lib_label(hit), hit.get('url')
@@ -2548,9 +2598,11 @@ class FTIRPlotterGUI:
         no_inten = 0
 
         scored, scanned = [], 0
-        for s in sources:
-            if s['kind'] == 'online':
-                continue                       # bounded online scan stays separate
+        offline_sources = [s for s in sources if s['kind'] != 'online']
+        if not offline_sources and any(s['kind'] == 'online' for s in sources):
+            self.nist_match_by_peaks()
+            return
+        for s in offline_sources:
             for e in s['entries']:
                 if q and q not in self._db_haystack(s['kind'], e):
                     continue
@@ -3052,7 +3104,7 @@ class FTIRPlotterGUI:
         if scanning:
             self.btn_nist_match.config(text="⏹ Stop scanning", command=self._nist_stop_scan)
         else:
-            self.btn_nist_match.config(text="🎯 Match by Selected Peaks (NIST)",
+            self.btn_nist_match.config(text="🎯 Match NIST Search Hits",
                                        command=self.nist_match_by_peaks)
 
     def nist_match_by_peaks(self):
@@ -3253,6 +3305,7 @@ class FTIRPlotterGUI:
         if self.active_datasets:
             self.save_to_history()
         self.active_datasets.clear(); self.clear_fitted_artists(); self.cursor_line = None
+        self._peakid_annot = None; self._peakid_last = None
         self.ax.clear(); self.configure_axis_labels(); self.refresh_checkbox_targets_panel(); self.canvas.draw()
         self.fitting_mode_active = False; self.normalization_mode_active = False
         self.adjust_mode = None; self.adjust_armed = False; self.line_map = {}
