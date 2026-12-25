@@ -357,9 +357,8 @@ def _as_rows(tbl):
     try:
         import pandas as pd
         if isinstance(tbl, pd.DataFrame):
-            df = tbl.copy()
-            df.columns = [str(c).lower() for c in df.columns]
-            return df.to_dict("records")
+            cols = [str(c).lower() for c in tbl.columns]
+            return [dict(zip(cols, vals)) for vals in tbl.itertuples(index=False, name=None)]
     except ImportError:
         pass
     if isinstance(tbl, dict):
@@ -456,6 +455,11 @@ def build(wav, spectra, meta_rows, args):
     kept = skipped_type = skipped_filter = skipped_bad = 0
     flt = (args.filter or "").lower()
     want = "both" if getattr(args, "include_ftir", False) else getattr(args, "only", "raman")
+    # Pre-sort the shared wavenumber axis once instead of per spectrum.
+    wav_arr = np.asarray(wav, dtype=float)
+    wav_order = np.argsort(wav_arr)
+    wav_sorted = wav_arr[wav_order]
+    wav_finite = np.isfinite(wav_sorted)
 
     with h5py.File(args.out, "w") as h5:
         h5.attrs["source"] = "OpenSpecy"
@@ -491,18 +495,16 @@ def build(wav, spectra, meta_rows, args):
                 skipped_filter += 1
                 continue
 
-            y = np.asarray(spectra[col], dtype=float)
-            x = np.asarray(wav, dtype=float)
-            if y.shape != x.shape:
+            y_raw = np.asarray(spectra[col], dtype=float)
+            if y_raw.shape != wav_arr.shape:
                 skipped_bad += 1
                 continue
-            good = np.isfinite(x) & np.isfinite(y)
-            x, y = x[good], y[good]
+            y_sorted = y_raw[wav_order]
+            good = wav_finite & np.isfinite(y_sorted)
+            x, y = wav_sorted[good], y_sorted[good]
             if x.size < 5:
                 skipped_bad += 1
                 continue
-            order = np.argsort(x)
-            x, y = x[order], y[order]
 
             x, y = crop(x, y, args.xmin, args.xmax)
             if x.size < 5:

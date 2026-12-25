@@ -108,45 +108,66 @@ PEAKID_TOP_SHOW = 6
 PEAKID_MAX_POSITIONS = 40_000_000
 
 def peak_index_build(sources, skip_kinds=('online',)):
-    """Flatten every reference band into one sorted position array."""
-    entries, pos_parts, ent_parts = [], [], []
+    """Flatten every reference band into one sorted float32 position array."""
+    entries, pos_parts, counts = [], [], []
     for s in sources:
         # 'online' sources carry no entries list; the raw-.txt 'folder' kind that
         # also had to be skipped here was removed in 2026.07.28.6.
         if s.get('kind') in skip_kinds:
             continue
+        skind = s.get('kind', '')
+        slabel = s.get('label', '')
+        skey = s.get('key', '')
         for e in (s.get('entries') or []):
-            p = np.asarray(e.get('peaks') if e.get('peaks') is not None else [], dtype=float)
+            raw = e.get('peaks')
+            if raw is None:
+                continue
+            p = np.asarray(raw, dtype=np.float32)
             if p.size:
-                p = p[np.isfinite(p)]
+                if not np.all(np.isfinite(p)):
+                    p = p[np.isfinite(p)]
             if not p.size:
                 continue
-            ei = len(entries)
-            entries.append({'rec': e, 'label': s.get('label', ''), 'key': s.get('key', '')})
+            entries.append({'rec': e, 'label': slabel, 'key': skey, 'kind': skind})
             pos_parts.append(p)
-            ent_parts.append(np.full(p.size, ei, dtype=np.int64))
+            counts.append(p.size)
     if not entries:
         return None
     pos = np.concatenate(pos_parts)
-    ent = np.concatenate(ent_parts)
-    order = np.argsort(pos, kind='stable')
-    return {'pos': pos[order], 'ent': ent[order], 'entries': entries,
-            'n_peaks': int(pos.size), 'xlo': float(pos.min()), 'xhi': float(pos.max())}
+    ent = np.repeat(np.arange(len(entries), dtype=np.int32), counts)
+    order = np.argsort(pos, kind='quicksort')
+    pos_sorted = pos[order]
+    return {'pos': pos_sorted, 'ent': ent[order], 'entries': entries,
+            'n_peaks': int(pos_sorted.size),
+            'xlo': float(pos_sorted[0]), 'xhi': float(pos_sorted[-1])}
 
 def peak_index_at(idx, x, tol):
     """Entry indices with at least one band within tol of x (sorted, unique)."""
     if not idx:
-        return np.empty(0, dtype=np.int64)
+        return np.empty(0, dtype=np.int32)
     lo = int(np.searchsorted(idx['pos'], x - tol, side='left'))
     hi = int(np.searchsorted(idx['pos'], x + tol, side='right'))
     if hi <= lo:
-        return np.empty(0, dtype=np.int64)
+        return np.empty(0, dtype=np.int32)
     return np.unique(idx['ent'][lo:hi])
+
+def peak_match_candidates(idx, exp_peaks, tolerance):
+    """Union of entry indices matching at least one experimental peak within tolerance."""
+    if not idx or not exp_peaks:
+        return np.empty(0, dtype=np.int32)
+    tol_pad = float(tolerance) + 1e-4
+    parts = [peak_index_at(idx, float(ex), tol_pad) for ex in exp_peaks]
+    non_empty = [p for p in parts if p.size]
+    if not non_empty:
+        return np.empty(0, dtype=np.int32)
+    if len(non_empty) == 1:
+        return non_empty[0]
+    return np.unique(np.concatenate(non_empty))
 
 def peak_index_narrow(idx, marked, tol):
     """References still consistent with every peak marked so far."""
     if not idx:
-        return np.empty(0, dtype=np.int64)
+        return np.empty(0, dtype=np.int32)
     keep = None
     for mx in marked:
         hits = peak_index_at(idx, mx, tol)
@@ -154,7 +175,7 @@ def peak_index_narrow(idx, marked, tol):
         if keep.size == 0:
             break
     if keep is None:
-        keep = np.arange(len(idx['entries']), dtype=np.int64)
+        keep = np.arange(len(idx['entries']), dtype=np.int32)
     return keep
 
 def peak_index_rank(idx, ids, query, tol):
@@ -257,8 +278,9 @@ def flat_entries(f, file_source, decode, url_for=None, id_keys=('id',)):
     """
     import numpy as _np
 
-    peaks_all = _np.asarray(f['peaks_all'][:], dtype=float)
-    inten_all = _np.asarray(f['inten_all'][:], dtype=float) if 'inten_all' in f else None
+    peaks_all = _np.asarray(f['peaks_all'][:], dtype=_np.float32)
+    inten_all = _np.asarray(f['inten_all'][:], dtype=_np.float32) if 'inten_all' in f else None
+    empty_f32 = _np.zeros(0, dtype=_np.float32)
     offs = _np.asarray(f['offsets'][:], dtype='int64')
     n = int(offs.size) - 1
     if n < 0:
@@ -286,7 +308,7 @@ def flat_entries(f, file_source, decode, url_for=None, id_keys=('id',)):
             'url': (urls[i] if urls else '') or (url_for(ident) if url_for else ''),
             'peaks': peaks_all[lo:hi],
             'intensities': (inten_all[lo:hi] if inten_all is not None
-                            else _np.zeros(0)),
+                            else empty_f32),
         })
     return entries
 
@@ -295,21 +317,14 @@ def peak_match_score(reference_peaks, experimental_peaks, tolerance):
     """Figure-of-merit for how well a reference's peaks explain the marked peaks.
     Returns (score_percent, average_closeness, matched_count)."""
     ref = np.asarray(reference_peaks, dtype=float)
-    exp = list(experimental_peaks)
-    if not exp or ref.size == 0:
+    exp = np.asarray(experimental_peaks, dtype=float)
+    if exp.size == 0 or ref.size == 0:
         return 0.0, float(tolerance), 0
-    matched = 0
-    cumulative = 0.0
-    for ex in exp:
-        delta = np.min(np.abs(ref - ex))
-        if delta <= tolerance:
-            matched += 1
-            cumulative += delta
-        else:
-            cumulative += tolerance  # out-of-tolerance penalty
-    score = (matched / len(exp)) * 100.0
-    avg = cumulative / len(exp)
-    return score, avg, matched
+    deltas = np.min(np.abs(ref[None, :] - exp[:, None]), axis=1)
+    hits = deltas <= tolerance
+    matched = int(np.count_nonzero(hits))
+    cumulative = float(np.sum(np.where(hits, deltas, tolerance)))
+    return (matched / exp.size) * 100.0, cumulative / exp.size, matched
 
 
 def peak_match_exclusive(reference_peaks, reference_intensities, experimental_peaks,
@@ -333,7 +348,7 @@ def peak_match_exclusive(reference_peaks, reference_intensities, experimental_pe
     unexplained strong peaks sinks even when it contains everything marked.
     """
     ref = np.asarray(reference_peaks, dtype=float)
-    score, avg, matched = peak_match_score(ref, experimental_peaks, tolerance)
+    exp = np.asarray(experimental_peaks, dtype=float)
 
     inten = None
     if reference_intensities is not None:
@@ -341,21 +356,35 @@ def peak_match_exclusive(reference_peaks, reference_intensities, experimental_pe
         if inten.size != ref.size:
             inten = None
     have_int = inten is not None
-    floor = (float(np.max(inten)) * floor_frac) if have_int and inten.size else -np.inf
 
-    exp = list(experimental_peaks)
-    considered = explained = 0
-    for i, p in enumerate(ref):
-        if xmin is not None and (p < xmin or p > xmax):
-            continue
-        if have_int and inten[i] < floor:
-            continue
-        considered += 1
-        if exp and np.min(np.abs(np.asarray(exp, dtype=float) - p)) <= tolerance:
-            explained += 1
+    if ref.size == 0:
+        return (0.0, float(tolerance), 0, 0.0, 0.0, 0, 0, have_int)
 
-    recall = score / 100.0
-    precision = (explained / considered) if considered else 0.0
+    obs = np.ones(ref.size, dtype=bool)
+    if xmin is not None:
+        obs &= (ref >= xmin) & (ref <= xmax)
+    if have_int and inten.size:
+        obs &= (inten >= float(np.max(inten)) * floor_frac)
+    considered = int(np.count_nonzero(obs))
+
+    if exp.size == 0:
+        return (0.0, float(tolerance), 0, 0.0, 0.0, considered, considered, have_int)
+
+    diff = np.abs(ref[:, None] - exp[None, :])
+    exp_deltas = np.min(diff, axis=0)
+    exp_hits = exp_deltas <= tolerance
+    matched = int(np.count_nonzero(exp_hits))
+    avg = float(np.sum(np.where(exp_hits, exp_deltas, tolerance))) / exp.size
+    recall = matched / exp.size
+
+    if considered:
+        ref_deltas = np.min(diff[obs], axis=1)
+        explained = int(np.count_nonzero(ref_deltas <= tolerance))
+        precision = explained / considered
+    else:
+        explained = 0
+        precision = 0.0
+
     f1 = (2 * recall * precision / (recall + precision)) if (recall + precision) else 0.0
     return (f1 * 100.0, avg, matched, recall * 100.0, precision * 100.0,
             considered - explained, considered, have_int)
@@ -368,9 +397,12 @@ def snip_background(y, iterations=40):
     max_iter = min(iterations, int(n / 2) - 1)
     if max_iter < 1:
         return np.zeros_like(bg)
+    buf = bg.copy()
     for p in range(1, max_iter + 1):
-        temp = np.copy(bg)
-        bg[p:-p] = np.minimum(bg[p:-p], (temp[:-2*p] + temp[2*p:]) / 2.0)
+        buf[:p] = bg[:p]
+        buf[-p:] = bg[-p:]
+        np.minimum(bg[p:-p], (bg[:-2*p] + bg[2*p:]) * 0.5, out=buf[p:-p])
+        bg, buf = buf, bg
     return bg
 
 
@@ -2761,65 +2793,128 @@ class RamanPlotterGUI:
                 xhi = _hi if xhi is None else max(xhi, _hi)
         no_inten = 0
 
-        scored, scanned = [], 0
         offline_sources = [s for s in sources if s['kind'] != 'online']
         if not offline_sources and any(s['kind'] == 'online' for s in sources):
             self._rod_match_online(exp_peaks, tolerance)
             return
-        for s in offline_sources:
-            for e in s['entries']:
-                if q and q not in self._db_haystack(s['kind'], e):
-                    continue
-                peaks = e.get('peaks')
-                if peaks is None or len(peaks) == 0:
-                    continue
-                scanned += 1
-                if exclusive:
-                    (score, avg, matched, recall, precision,
-                     extra, considered, have_int) = peak_match_exclusive(
-                        peaks, e.get('intensities'), exp_peaks, tolerance,
-                        xlo, xhi, floor_frac)
-                    if not have_int:
-                        no_inten += 1
-                else:
-                    score, avg, matched = peak_match_score(peaks, exp_peaks, tolerance)
-                    recall = precision = extra = considered = None
-                if matched > 0:
-                    scored.append({'score': score, 'avg': avg, 'matched': matched,
-                                   'recall': recall, 'precision': precision, 'extra': extra,
-                                   'considered': considered, 
-                                   'name': e.get('name'), 'id': e.get('id'),
-                                   'tag': self._db_tag(s['kind'], e), 'kind': s['kind'],
-                                   'group': e.get('group'), 'lib_path': e.get('lib_path'),
-                                   'url': e.get('url'), 'cod_url': e.get('cod_url', ''),
-                                   'detail': e.get('formula') or e.get('collection') or ''})
-        # Nothing scanned means the search box filtered every entry out, which is
-        # a different problem from too tight a tolerance; "try a larger tolerance"
-        # would send the user the wrong way.
-        if not scanned and q:
-            total = sum(src['count'] for src in sources)
-            self.db_update_status(
-                f'Nothing to match: "{q}" excludes all {total:,} entries.')
-            messagebox.showinfo(
-                "Nothing to Match",
-                f'No reference matches the search box ("{q}"), so there was '
-                f'nothing to rank.\n\nThe search text filters Match as well as the '
-                f'result list. Clear the box to match against all {total:,} entries.')
+        if getattr(self, '_db_match_busy', False):
             return
-        scored.sort(key=lambda t: (-t['score'], t['avg']))
-        note = ""
-        if exclusive:
-            note = f" \u00b7 exclusive, floor {floor_frac * 100:g}%"
-            if xlo is not None:
-                note += f", range {xlo:g}\u2013{xhi:g}"
-            if no_inten:
-                note += f", {no_inten} without intensities"
-        self.db_update_status(
-            f"Matched {len(scored)}/{scanned} references across "
-            f"{len([s for s in sources if s['kind'] != 'online'])} source(s) "
-            f"(tol \u00b1{tolerance:g} cm⁻¹{note}).")
-        self._db_show_match_results(scored[:100], len(exp_peaks), tolerance,
-                                    exclusive=exclusive)
+        self._db_match_busy = True
+        sig = self.peakid_source_sig()
+        cached_idx = self._peakid_index if (self._peakid_index is not None and sig == self._peakid_sig) else None
+        total_entries = sum(src['count'] for src in sources)
+        n_offline_sources = len(offline_sources)
+        self.db_update_status("Matching marked peaks against reference libraries…")
+
+        def _worker():
+            idx = cached_idx
+            built_new = False
+            if idx is None:
+                positions = sum(0 if e.get('peaks') is None else len(e['peaks'])
+                                for s in offline_sources if s.get('entries') for e in s['entries'])
+                if positions <= PEAKID_MAX_POSITIONS:
+                    idx = peak_index_build(offline_sources)
+                    built_new = idx is not None
+
+            scored, scanned, no_inten = [], 0, 0
+            if idx is not None:
+                cand_ids = peak_match_candidates(idx, exp_peaks, tolerance)
+                if q:
+                    scanned = sum(
+                        1 for item in idx['entries']
+                        if q in self._db_haystack(item['kind'], item['rec'])
+                    )
+                else:
+                    scanned = len(idx['entries'])
+                for ei in cand_ids:
+                    item = idx['entries'][int(ei)]
+                    e, skind = item['rec'], item['kind']
+                    if q and q not in self._db_haystack(skind, e):
+                        continue
+                    peaks = e.get('peaks')
+                    if peaks is None or len(peaks) == 0:
+                        continue
+                    if exclusive:
+                        (score, avg, matched, recall, precision,
+                         extra, considered, have_int) = peak_match_exclusive(
+                            peaks, e.get('intensities'), exp_peaks, tolerance,
+                            xlo, xhi, floor_frac)
+                        if not have_int:
+                            no_inten += 1
+                    else:
+                        score, avg, matched = peak_match_score(peaks, exp_peaks, tolerance)
+                        recall = precision = extra = considered = None
+                    if matched > 0:
+                        scored.append({'score': score, 'avg': avg, 'matched': matched,
+                                       'recall': recall, 'precision': precision, 'extra': extra,
+                                       'considered': considered,
+                                       'name': e.get('name'), 'id': e.get('id'),
+                                       'tag': self._db_tag(skind, e), 'kind': skind,
+                                       'group': e.get('group'), 'lib_path': e.get('lib_path'),
+                                       'url': e.get('url'), 'cod_url': e.get('cod_url', ''),
+                                       'detail': e.get('formula') or e.get('collection') or ''})
+            else:
+                for s in offline_sources:
+                    for e in s['entries']:
+                        if q and q not in self._db_haystack(s['kind'], e):
+                            continue
+                        peaks = e.get('peaks')
+                        if peaks is None or len(peaks) == 0:
+                            continue
+                        scanned += 1
+                        if exclusive:
+                            (score, avg, matched, recall, precision,
+                             extra, considered, have_int) = peak_match_exclusive(
+                                peaks, e.get('intensities'), exp_peaks, tolerance,
+                                xlo, xhi, floor_frac)
+                            if not have_int:
+                                no_inten += 1
+                        else:
+                            score, avg, matched = peak_match_score(peaks, exp_peaks, tolerance)
+                            recall = precision = extra = considered = None
+                        if matched > 0:
+                            scored.append({'score': score, 'avg': avg, 'matched': matched,
+                                           'recall': recall, 'precision': precision, 'extra': extra,
+                                           'considered': considered,
+                                           'name': e.get('name'), 'id': e.get('id'),
+                                           'tag': self._db_tag(s['kind'], e), 'kind': s['kind'],
+                                           'group': e.get('group'), 'lib_path': e.get('lib_path'),
+                                           'url': e.get('url'), 'cod_url': e.get('cod_url', ''),
+                                           'detail': e.get('formula') or e.get('collection') or ''})
+            scored.sort(key=lambda t: (-t['score'], t['avg']))
+            self.root.after(0, lambda: _finish(scored, scanned, no_inten, idx, built_new))
+
+        def _finish(scored, scanned, no_inten, idx, built_new):
+            self._db_match_busy = False
+            if built_new and self.peakid_source_sig() == sig:
+                self._peakid_index = idx
+                self._peakid_sig = sig
+                self._peakid_base = None
+                self._peakid_base_sig = ""
+            if not scanned and q:
+                self.db_update_status(
+                    f'Nothing to match: "{q}" excludes all {total_entries:,} entries.')
+                messagebox.showinfo(
+                    "Nothing to Match",
+                    f'No reference matches the search box ("{q}"), so there was '
+                    f'nothing to rank.\n\nThe search text filters Match as well as the '
+                    f'result list. Clear the box to match against all {total_entries:,} entries.')
+                return
+            note = ""
+            if exclusive:
+                note = f" \u00b7 exclusive, floor {floor_frac * 100:g}%"
+                if xlo is not None:
+                    note += f", range {xlo:g}\u2013{xhi:g}"
+                if no_inten:
+                    note += f", {no_inten} without intensities"
+            self.db_update_status(
+                f"Matched {len(scored)}/{scanned} references across "
+                f"{n_offline_sources} source(s) "
+                f"(tol \u00b1{tolerance:g} cm⁻¹{note}).")
+            self._db_show_match_results(scored[:100], len(exp_peaks), tolerance,
+                                        exclusive=exclusive)
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _db_show_match_results(self, scored, n_exp, tolerance, exclusive=False):
         if not scored:

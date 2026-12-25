@@ -154,47 +154,42 @@ def select_from_db3(db3_path, args):
         sql += " WHERE " + " AND ".join(where)
     sql += " ORDER BY file"
 
-    rows = [dict(r) for r in cur.execute(sql, params).fetchall()]
-    con.close()
-
-    # Element-based filtering is done in Python (COD has no element columns).
     want = set(_normalise_element_list(args.elements)) if args.elements else set()
     excl = set(_normalise_element_list(args.exclude_elements)) if args.exclude_elements else set()
     if getattr(args, "inorganic", False):
         excl |= {"C", "H"}                          # inorganic = no carbon, no hydrogen
     need_pass = bool(want or excl or getattr(args, "organic", False))
-    if need_pass:
-        filtered = []
-        for r in rows:
-            els = elements_in_formula(r.get("calcformula") or r.get("formula"))
-            if not els:
-                continue
-            if want:
-                if args.only_elements:
-                    if not (els <= want):           # subset: no other elements
-                        continue
-                elif not (want <= els):             # must contain all requested
+    seen = {} if args.max_per_formula else None
+    rows = []
+    limit = getattr(args, "limit", None)
+    try:
+        for rec in cur.execute(sql, params):
+            r = dict(rec)
+            if need_pass:
+                els = elements_in_formula(r.get("calcformula") or r.get("formula"))
+                if not els:
                     continue
-            if getattr(args, "organic", False) and not ({"C", "H"} <= els):
-                continue
-            if excl and (els & excl):               # drop if any excluded element present
-                continue
-            filtered.append(r)
-        rows = filtered
-
-    # Optional de-duplication: keep at most N per (reduced formula, space group).
-    if args.max_per_formula:
-        seen = {}
-        deduped = []
-        for r in rows:
-            key = (r.get("calcformula") or r.get("formula"), r.get("sgNumber"))
-            seen[key] = seen.get(key, 0) + 1
-            if seen[key] <= args.max_per_formula:
-                deduped.append(r)
-        rows = deduped
-
-    if args.limit:
-        rows = rows[: args.limit]
+                if want:
+                    if args.only_elements:
+                        if not (els <= want):       # subset: no other elements
+                            continue
+                    elif not (want <= els):         # must contain all requested
+                        continue
+                if getattr(args, "organic", False) and not ({"C", "H"} <= els):
+                    continue
+                if excl and (els & excl):           # drop if any excluded element present
+                    continue
+            if seen is not None:
+                key = (r.get("calcformula") or r.get("formula"), r.get("sgNumber"))
+                cnt = seen.get(key, 0) + 1
+                seen[key] = cnt
+                if cnt > args.max_per_formula:
+                    continue
+            rows.append(r)
+            if limit and len(rows) >= limit:
+                break
+    finally:
+        con.close()
     return rows
 
 
@@ -271,7 +266,7 @@ def get_cif(cod_id, cfg):
 # Compute: CIF -> powder pattern via pymatgen
 # ============================================================================
 
-def compute_pattern(cif_text, wavelength, tt_range):
+def compute_pattern(cif_text, wavelength, tt_range, calc=None):
     """Return (peak_2theta[], peak_intensity[]) from CIF text.
 
     Parses tolerantly (a generous occupancy tolerance salvages the many
@@ -279,7 +274,9 @@ def compute_pattern(cif_text, wavelength, tt_range):
     and quietly (pymatgen's CIF warnings are suppressed)."""
     import warnings
     from pymatgen.io.cif import CifParser
-    from pymatgen.analysis.diffraction.xrd import XRDCalculator
+    if calc is None:
+        from pymatgen.analysis.diffraction.xrd import XRDCalculator
+        calc = XRDCalculator(wavelength=wavelength)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         try:
@@ -289,7 +286,6 @@ def compute_pattern(cif_text, wavelength, tt_range):
         structures = parser.parse_structures(primitive=False)
         if not structures:
             raise ValueError("no parseable structure in CIF")
-        calc = XRDCalculator(wavelength=wavelength)
         pat = calc.get_pattern(structures[0], two_theta_range=tuple(tt_range))
     return np.asarray(pat.x, dtype=float), np.asarray(pat.y, dtype=float)
 
@@ -299,9 +295,14 @@ def broaden(peaks_x, peaks_y, xmin, xmax, step, sigma):
     Matches the broadening the app uses for reference overlays."""
     x = np.arange(xmin, xmax + step, step)
     y = np.zeros_like(x)
+    pad = 6.0 * sigma
+    n = x.size
     for c, h in zip(peaks_x, peaks_y):
-        y += h * np.exp(-((x - c) / sigma) ** 2)
-    if y.max() > 0:
+        i0 = max(0, int(np.floor((c - pad - xmin) / step)))
+        i1 = min(n, int(np.ceil((c + pad - xmin) / step)) + 1)
+        if i1 > i0:
+            y[i0:i1] += h * np.exp(-((x[i0:i1] - c) / sigma) ** 2)
+    if y.size and y.max() > 0:
         y = y / y.max() * 100.0
     return x, y
 
@@ -325,14 +326,35 @@ def reduced_formula(row):
     return str(f).replace("-", " ").strip()
 
 
+_WORKER_CFG = None
+_WORKER_CALC = None
+
+
+def _init_worker(cfg):
+    global _WORKER_CFG, _WORKER_CALC
+    _WORKER_CFG = cfg
+    try:
+        from pymatgen.analysis.diffraction.xrd import XRDCalculator
+        _WORKER_CALC = XRDCalculator(wavelength=cfg["wavelength"])
+    except Exception:
+        _WORKER_CALC = None
+
+
 def _build_one(task):
     """Worker: fetch/read a CIF and compute its reflection list.
     Returns (cod_id, meta, peaks_x, peaks_y, error). Kept small (peaks only)
-    so it pickles cheaply across processes; broadening happens in the parent."""
-    cid, meta, cfg = task
+    so it pickles cheaply across processes; cfg and XRDCalculator live in
+    per-worker globals initialized once via _init_worker."""
+    if len(task) == 3:
+        cid, meta, cfg = task
+        calc = None
+    else:
+        cid, meta = task
+        cfg = _WORKER_CFG
+        calc = _WORKER_CALC
     try:
         cif = get_cif(cid, cfg)
-        px, py = compute_pattern(cif, cfg["wavelength"], cfg["tt"])
+        px, py = compute_pattern(cif, cfg["wavelength"], cfg["tt"], calc=calc)
         if px.size == 0:
             raise ValueError("no reflections in range")
         mx = cfg.get("max_peaks")
@@ -356,7 +378,7 @@ def build_library(rows, args):
         formula = reduced_formula(r)
         tasks.append((int(r["file"]),
                       {"name": display_name(r, formula), "formula": formula,
-                       "sg": str(r.get("sg") or "")}, cfg))
+                       "sg": str(r.get("sg") or "")}))
     total = len(tasks)
     jobs = max(1, args.jobs)
     if jobs > 1 and not args.mirror:
@@ -366,10 +388,11 @@ def build_library(rows, args):
     def results_iter():
         if jobs > 1:
             from multiprocessing import Pool
-            with Pool(jobs) as pool:
+            with Pool(jobs, initializer=_init_worker, initargs=(cfg,)) as pool:
                 for res in pool.imap_unordered(_build_one, tasks, chunksize=16):
                     yield res
         else:
+            _init_worker(cfg)
             for t in tasks:
                 yield _build_one(t)
 

@@ -231,15 +231,26 @@ def _lum(path):
         return np.asarray(im.convert("RGB"), dtype=np.float32).sum(axis=2)
 
 
-def detect_frame(map_paths):
+def _load_map_images(maps):
+    """Load each map image once into (rgb_pil_image, lum_float32_array)."""
+    loaded = []
+    for _, _, _, _, path in maps:
+        with PILImage.open(path) as im:
+            rgb = im.convert("RGB")
+            lum = np.asarray(rgb, dtype=np.float32).sum(axis=2)
+            loaded.append((rgb, lum))
+    return loaded
+
+
+def detect_frame(map_paths, lums=None):
     """Detect the active map rectangle from the union of all maps.
 
     Returns (left, top, right, bottom) suitable for PIL.crop.
     """
     union = None
     ref_shape = None
-    for p in map_paths:
-        b = _lum(p)
+    arrays = lums if lums is not None else (_lum(p) for p in map_paths)
+    for b in arrays:
         if ref_shape is None:
             ref_shape = b.shape
         elif b.shape != ref_shape:
@@ -247,6 +258,7 @@ def detect_frame(map_paths):
             continue
         banner_h = min(70, max(0, b.shape[0] // 8))
         if banner_h > 0:
+            b = b.copy()
             b[b.shape[0] - banner_h:, :] = 0          # mask the bottom info banner
         union = b if union is None else np.maximum(union, b)
     mask = union > 25
@@ -259,12 +271,12 @@ def detect_frame(map_paths):
     return (int(cols.min()), int(rows.min()), int(cols.max()) + 1, int(rows.max()) + 1)
 
 
-def coverage_stats(maps, box):
+def coverage_stats(maps, box, lums=None):
     """Return list of dicts with coverage% and mean brightness per element."""
     left, top, right, bottom = box
     out = []
-    for sym, name, w, h, path in maps:
-        lum = _lum(path)
+    for idx, (sym, name, w, h, path) in enumerate(maps):
+        lum = lums[idx] if lums is not None else _lum(path)
         ih, iw = lum.shape
         b = lum[min(top, ih):min(bottom, ih), min(left, iw):min(right, iw)]
         if b.size == 0:
@@ -344,9 +356,12 @@ def build_pdf(out_path, sem, spectrum, maps, stats, params, font):
 
     usable = letter[0] - 2 * 0.7 * inch
 
-    def fit(path, maxw):
-        with PILImage.open(path) as im:
-            iw, ih = im.size
+    def fit(path, maxw, size=None):
+        if size is not None:
+            iw, ih = size
+        else:
+            with PILImage.open(path) as im:
+                iw, ih = im.size
         return Image(path, width=maxw, height=maxw * ih / iw)
 
     story = []
@@ -454,7 +469,7 @@ def build_pdf(out_path, sem, spectrum, maps, stats, params, font):
             sy = _xml_escape(str(s["symbol"]))
             lab = Paragraph(f'<font color="{col}"><b>&#9632;</b></font> &nbsp;<b>{nm} ({sy})</b>',
                             ParagraphStyle('ml', parent=BODY, fontSize=9.5, spaceAfter=2))
-            return [lab, fit(s["crop"], mapw)]
+            return [lab, fit(s["crop"], mapw, size=s.get("crop_size"))]
 
         ordered = sorted(stats, key=lambda x: -x["lit"])
         grid_rows = []
@@ -569,27 +584,33 @@ def main():
         for k, v in ocr.items():
             params.setdefault(k, v)
 
-    box = detect_frame([m[4] for m in maps])
-    print(f"Detected map frame (l,t,r,b): {box}")
-    stats = coverage_stats(maps, box)
+    loaded_maps = _load_map_images(maps)
+    try:
+        lums = [lum for _, lum in loaded_maps]
+        box = detect_frame([m[4] for m in maps], lums=lums)
+        print(f"Detected map frame (l,t,r,b): {box}")
+        stats = coverage_stats(maps, box, lums=lums)
 
-    # crop each map to the frame into an auto-cleaned temporary directory
-    out_path = args.output or os.path.join(args.input, "SEM_EDX_summary.pdf")
-    font = register_unicode_font()
-    with tempfile.TemporaryDirectory(prefix="sem_edx_crops_") as tmpdir:
-        for i, (s, (sym, name, w, h, path)) in enumerate(zip(stats, maps)):
-            crop_path = os.path.join(tmpdir, f"crop_{i}_{sym}.png")
-            with PILImage.open(path) as im:
-                rgb = im.convert("RGB")
+        # crop each map to the frame into an auto-cleaned temporary directory
+        out_path = args.output or os.path.join(args.input, "SEM_EDX_summary.pdf")
+        font = register_unicode_font()
+        with tempfile.TemporaryDirectory(prefix="sem_edx_crops_") as tmpdir:
+            for i, (s, (sym, name, w, h, path), (rgb, _)) in enumerate(zip(stats, maps, loaded_maps)):
+                crop_path = os.path.join(tmpdir, f"crop_{i}_{sym}.png")
                 iw, ih = rgb.size
                 l, t, r, b = box
                 cbox = (min(l, iw), min(t, ih), min(r, iw), min(b, ih))
                 if cbox[2] <= cbox[0] or cbox[3] <= cbox[1]:
                     cbox = (0, 0, iw, ih)
-                rgb.crop(cbox).save(crop_path)
-            s["crop"] = crop_path
+                cropped = rgb.crop(cbox)
+                cropped.save(crop_path)
+                s["crop"] = crop_path
+                s["crop_size"] = cropped.size
 
-        build_pdf(out_path, sem, spectrum, maps, stats, params, font)
+            build_pdf(out_path, sem, spectrum, maps, stats, params, font)
+    finally:
+        for rgb, _ in loaded_maps:
+            rgb.close()
     print(f"Wrote {out_path}")
 
 

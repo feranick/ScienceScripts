@@ -447,20 +447,35 @@
         }
 
         function interpolateArray(targetX, blankX, blankY) {
-            let resultY = [];
+            const n = blankX.length;
+            if (n === 0) return targetX.map(() => 0);
+            if (n === 1) return targetX.map(() => blankY[0]);
+            let bx = blankX, by = blankY;
+            if (bx[n - 1] < bx[0]) { bx = bx.slice().reverse(); by = by.slice().reverse(); }
+            const resultY = new Array(targetX.length);
+            let idx = 0, prevTx = -Infinity;
             for (let i = 0; i < targetX.length; i++) {
-                let tx = targetX[i];
-                if (tx <= blankX[0]) {
-                    resultY.push(blankY[0]);
-                } else if (tx >= blankX[blankX.length - 1]) {
-                    resultY.push(blankY[blankY.length - 1]);
+                const tx = targetX[i];
+                if (tx <= bx[0]) {
+                    resultY[i] = by[0];
+                } else if (tx >= bx[n - 1]) {
+                    resultY[i] = by[n - 1];
                 } else {
-                    let idx = 0;
-                    while (idx < blankX.length - 1 && blankX[idx + 1] < tx) { idx++; }
-                    let x0 = blankX[idx], x1 = blankX[idx + 1];
-                    let y0 = blankY[idx], y1 = blankY[idx + 1];
-                    resultY.push(y0 + (tx - x0) * (y1 - y0) / (x1 - x0));
+                    if (tx < prevTx) {
+                        let lo = 0, hi = n - 2;
+                        while (lo < hi) {
+                            const mid = (lo + hi + 1) >> 1;
+                            if (bx[mid] <= tx) lo = mid; else hi = mid - 1;
+                        }
+                        idx = lo;
+                    } else {
+                        while (idx < n - 2 && bx[idx + 1] < tx) idx++;
+                    }
+                    const x0 = bx[idx], x1 = bx[idx + 1];
+                    const y0 = by[idx], y1 = by[idx + 1];
+                    resultY[i] = x1 !== x0 ? y0 + (tx - x0) * (y1 - y0) / (x1 - x0) : y0;
                 }
+                prevTx = tx;
             }
             return resultY;
         }
@@ -508,7 +523,7 @@
 
         function smoothNoise() {
             let winSize = parseInt(document.getElementById('smooth-window-input').value);
-            if (isNaN(winSize) || winSize < 3) { winSize = 11; document.getElementById('smooth-window-input').value = "11"; }
+            if (isNaN(winSize) || winSize < 5) { winSize = (isNaN(winSize) || winSize < 3) ? 11 : 5; document.getElementById('smooth-window-input').value = String(winSize); }
             if (winSize % 2 === 0) winSize++;
 
             const datasetKeys = Object.keys(persistentDatasets).filter(k => !k.startsWith("__fit_") && !k.startsWith("__ref_"));
@@ -516,18 +531,22 @@
 
             saveToHistory(); clearFittedModelsCache();
 
+            // Exact quadratic (polyorder=2) Savitzky-Golay convolution weights
+            const half = Math.floor(winSize / 2);
+            const denom = (2 * half - 1) * (2 * half + 1) * (2 * half + 3);
+            const c0 = 3 * half * half + 3 * half - 1;
+            const kernel = new Float64Array(winSize);
+            for (let k = -half; k <= half; k++) kernel[k + half] = (3 * (c0 - 5 * k * k)) / denom;
+
             datasetKeys.forEach(key => {
-                const intensities = persistentDatasets[key].intensities; if (intensities.length <= winSize) return;
-                const smoothed = new Array(intensities.length); const half = Math.floor(winSize / 2);
-                let kernel = []; let sigma = half / 2.2; let sum = 0;
-                for (let i = -half; i <= half; i++) {
-                    let g = Math.exp(-(i * i) / (2 * sigma * sigma)); kernel.push(g); sum += g;
-                }
-                kernel = kernel.map(v => v / sum);
-                for (let i = 0; i < intensities.length; i++) {
+                const intensities = persistentDatasets[key].intensities;
+                const n = intensities.length;
+                if (n <= winSize) return;
+                const smoothed = new Array(n);
+                for (let i = 0; i < n; i++) {
                     let kSum = 0;
                     for (let w = -half; w <= half; w++) {
-                        let idx = i + w; if (idx < 0) idx = 0; if (idx >= intensities.length) idx = intensities.length - 1;
+                        let idx = i + w; if (idx < 0) idx = 0; else if (idx >= n) idx = n - 1;
                         kSum += intensities[idx] * kernel[w + half];
                     }
                     smoothed[i] = kSum;
@@ -1756,83 +1775,72 @@
         //   4. the conventional name  — rod_raman_library.h5
         // Under file:// none of these work (no directory listing, and fetch is
         // blocked), so the panel just waits for you to add libraries by hand.
+        const _discoverCache = new Map();
+        const _headSizeCache = new Map();
+
         async function discoverLibraryUrls(paramName, manifestName, defaultName) {
             const params = new URLSearchParams(location.search);
             const explicit = params.get(paramName);
             if (explicit) return explicit.split(',').map(s => s.trim()).filter(Boolean)
                                          .map(url => ({ url }));
 
-            const found = [];
-            try {                                    // 2) manifest
-                const r = await fetch(manifestName, { cache: 'no-cache' });
-                if (r.ok) {
-                    const list = await r.json();
-                    for (const item of (Array.isArray(list) ? list : (list.libraries || []))) {
-                        // A bare string still works; an object may carry a display
-                        // label and a one-line note, which read far better in the
-                        // offer list than a filename does.
-                        if (typeof item === 'string') { found.push({ url: item }); continue; }
-                        if (!item) continue;
-                        const url = item.file || item.url || item.path || item.name;
-                        if (!url) continue;
-                        found.push({ url,
-                                     label: item.label || item.title || item.name || null,
-                                     note: item.note || item.description || item.desc || null,
-                                     panel: (item.panel || '').toLowerCase() || null });
+            if (_discoverCache.has(manifestName)) return _discoverCache.get(manifestName);
+            const p = (async () => {
+                const found = [];
+                try {                                    // 2) manifest
+                    const r = await fetch(manifestName, { cache: 'no-cache' });
+                    if (r.ok) {
+                        const list = await r.json();
+                        for (const item of (Array.isArray(list) ? list : (list.libraries || []))) {
+                            if (typeof item === 'string') { found.push({ url: item }); continue; }
+                            if (!item) continue;
+                            const url = item.file || item.url || item.path || item.name;
+                            if (!url) continue;
+                            found.push({ url,
+                                         label: item.label || item.title || item.name || null,
+                                         note: item.note || item.description || item.desc || null,
+                                         panel: (item.panel || '').toLowerCase() || null });
+                        }
+                    }
+                } catch (e) { /* no manifest */ }
+                if (found.length) return found;
+
+                try {                                    // 3) directory index
+                    const r = await fetch('./', { cache: 'no-cache' });
+                    if (r.ok && (r.headers.get('content-type') || '').includes('html')) {
+                        const html = await r.text();
+                        const seen = new Set();
+                        for (const m of html.matchAll(/href="([^"?#]+\.(?:h5|hdf5))"/gi)) {
+                            let href = m[1];
+                            try { href = decodeURIComponent(href); } catch (e) {}
+                            if (href.startsWith('http') && !href.startsWith(location.origin)) continue;
+                            const name = href.split('/').pop();
+                            if (name && !seen.has(name)) { seen.add(name); found.push({ url: name }); }
+                        }
+                    }
+                } catch (e) { /* no index / blocked */ }
+                if (found.length) return found;
+
+                // 4) convention — probe candidates in parallel once
+                const base = [HOST_LIBRARY_URL, defaultName].concat(
+                    (typeof DB_CANDIDATE_LIBRARIES !== 'undefined') ? DB_CANDIDATE_LIBRARIES : []);
+                const candidates = [], seen = new Set();
+                for (const b of base) {
+                    if (!b) continue;
+                    for (const c of [b, b.replace(/\.(h5|hdf5)$/i, '_web.$1'), b.replace(/\.(h5|hdf5)$/i, '_flat.$1')]) {
+                        const k = c.toLowerCase();
+                        if (!seen.has(k)) { seen.add(k); candidates.push(c); }
                     }
                 }
-            } catch (e) { /* no manifest */ }
-            if (found.length) return found;
-
-            try {                                    // 3) directory index
-                const r = await fetch('./', { cache: 'no-cache' });
-                if (r.ok && (r.headers.get('content-type') || '').includes('html')) {
-                    const html = await r.text();
-                    const seen = new Set();
-                    for (const m of html.matchAll(/href="([^"?#]+\.(?:h5|hdf5))"/gi)) {
-                        let href = m[1];
-                        try { href = decodeURIComponent(href); } catch (e) {}
-                        if (href.startsWith('http') && !href.startsWith(location.origin)) continue;
-                        const name = href.split('/').pop();
-                        if (name && !seen.has(name)) { seen.add(name); found.push({ url: name }); }
-                    }
+                const sizes = await Promise.all(candidates.map(c => headSize(c)));
+                const hits = [];
+                for (let i = 0; i < candidates.length; i++) {
+                    if (sizes[i] !== null) hits.push({ url: candidates[i] });
                 }
-            } catch (e) { /* no index / blocked */ }
-            if (found.length) return found;
-
-            // 4) convention — probe the whole family, not just one name. This is
-            // what was missing: with no manifest and no directory index, only
-            // `defaultName` was ever tried, so a second library sitting right
-            // next to it (openspecy_raman.h5) was never found.
-            // Probe each conventional name and its "_web" sibling. The README
-            // recommends building a browser copy as <name>_web.h5, so those names
-            // are every bit as conventional as the originals — omitting them is
-            // what hid cod_inorganic_web.h5 sitting right next to the page.
-            const base = (typeof DB_CANDIDATE_LIBRARIES !== 'undefined')
-                ? [defaultName, ...DB_CANDIDATE_LIBRARIES] : [defaultName];
-            const candidates = [];
-            for (const b of base) {
-                candidates.push(b);
-                const web = b.replace(/\.(h5|hdf5)$/i, '_web.$1');
-                if (web !== b) candidates.push(web);
-                // repack_library.py --flat defaults to <name>_flat.h5, so that
-                // suffix is every bit as conventional as _web. Recommending a
-                // naming scheme and then not probing for it is exactly how
-                // cod_inorganic_web.h5 stayed invisible next to the page.
-                const flat = b.replace(/\.(h5|hdf5)$/i, '_flat.$1');
-                if (flat !== b) candidates.push(flat);
-            }
-            const seen = new Set(), hits = [];
-            for (const c of candidates) {
-                const key = c.toLowerCase();
-                if (seen.has(key)) continue;
-                seen.add(key);
-                if (await headSize(c) !== null) hits.push({ url: c });
-            }
-            // Every candidate was probed above, so if none exist there is nothing
-            // to offer. Returning [defaultName] here would only make the caller
-            // probe it a second time and 404 again.
-            return hits;
+                return hits;
+            })();
+            _discoverCache.set(manifestName, p);
+            return p;
         }
 
         // The single-library RRUFF panel owns its own file; discovering it here
@@ -1879,19 +1887,23 @@
         const HDF5_MAGIC = [0x89, 0x48, 0x44, 0x46, 0x0d, 0x0a, 0x1a, 0x0a];
 
         async function headSize(url) {
+            if (_headSizeCache.has(url)) return _headSizeCache.get(url);
+            let res = null;
             try {
                 const r = await fetch(url, { method: 'HEAD' });
                 if (r.ok) {
                     const ct = (r.headers.get('content-type') || '').toLowerCase();
                     if (!ct.includes('text/html')) {          // an HTML body is a 404 page
                         const len = r.headers.get('content-length');
-                        if (len) return parseInt(len, 10);
-                        return 0;                             // exists, size unknown
+                        res = len ? parseInt(len, 10) : 0;
                     }
-                    return null;
+                    _headSizeCache.set(url, res);
+                    return res;
                 }
             } catch (e) { /* HEAD unsupported or blocked — fall through */ }
-            return rangeProbe(url);
+            res = await rangeProbe(url);
+            _headSizeCache.set(url, res);
+            return res;
         }
 
         // 8-byte ranged GET: confirms the file is really HDF5 and reads its size.
@@ -2386,20 +2398,55 @@
             const exp = peakGuessesX.slice();
             const scored = [];
             let scanned = 0, noInten = 0;
-
-            for (const s of sources) {
-                for (const e of s.entries) {
-                    if (q && !dbHaystack(s.kind, e).includes(q)) continue;
-                    let peaks = e.peaks, inten = e.intensities;
+            const idx = peakIdEnsureIndex();
+            if (idx) {
+                const seen = new Uint8Array(idx.entries.length);
+                const candIds = [];
+                const tolPad = tol + 1e-4;
+                for (let k = 0; k < exp.length; k++) {
+                    const hits = peakIndexAt(idx, exp[k], tolPad);
+                    for (let j = 0; j < hits.length; j++) {
+                        const ei = hits[j];
+                        if (!seen[ei]) { seen[ei] = 1; candIds.push(ei); }
+                    }
+                }
+                if (q) {
+                    for (let i = 0; i < idx.entries.length; i++) {
+                        const item = idx.entries[i];
+                        if (dbHaystack(item.kind, item.rec).includes(q)) scanned++;
+                    }
+                } else {
+                    scanned = idx.entries.length;
+                }
+                for (let j = 0; j < candIds.length; j++) {
+                    const item = idx.entries[candIds[j]];
+                    const e = item.rec;
+                    if (q && !dbHaystack(item.kind, e).includes(q)) continue;
+                    const peaks = e.peaks, inten = e.intensities;
                     if (!peaks || !peaks.length) continue;
-                    scanned++;
                     const sc = exclusive
                         ? peakMatchExclusive(peaks, inten, exp, tol, xlo, xhi, floorPct / 100)
                         : peakMatchScore(peaks, exp, tol);
                     if (exclusive && !sc.haveInten) noInten++;
                     if (sc.matched > 0) scored.push({ ...sc, name: e.name, id: e.id,
-                        source: dbBadge(s.kind, e), kind: s.kind, srcLabel: s.label,
+                        source: dbBadge(item.kind, e), kind: item.kind, srcLabel: item.srcLabel,
                         detail: e.formula || e.collection || '', rec: e });
+                }
+            } else {
+                for (const s of sources) {
+                    for (const e of s.entries) {
+                        if (q && !dbHaystack(s.kind, e).includes(q)) continue;
+                        let peaks = e.peaks, inten = e.intensities;
+                        if (!peaks || !peaks.length) continue;
+                        scanned++;
+                        const sc = exclusive
+                            ? peakMatchExclusive(peaks, inten, exp, tol, xlo, xhi, floorPct / 100)
+                            : peakMatchScore(peaks, exp, tol);
+                        if (exclusive && !sc.haveInten) noInten++;
+                        if (sc.matched > 0) scored.push({ ...sc, name: e.name, id: e.id,
+                            source: dbBadge(s.kind, e), kind: s.kind, srcLabel: s.label,
+                            detail: e.formula || e.collection || '', rec: e });
+                    }
                 }
             }
             scored.sort((a, b) => (b.score - a.score) || (a.avg - b.avg));
@@ -2555,21 +2602,34 @@
             const n = y.length;
             if (n < 5) return [];
             let ymin = Infinity, ymax = -Infinity;
-            for (const v of y) { if (v < ymin) ymin = v; if (v > ymax) ymax = v; }
+            for (let i = 0; i < n; i++) { const v = y[i]; if (v < ymin) ymin = v; if (v > ymax) ymax = v; }
             const rng = ymax - ymin;
             if (rng <= 0) return [];
-            const yn = y.map(v => (v - ymin) / rng);
-            const cand = [];
-            for (let i = 1; i < n - 1; i++) { if (yn[i] > yn[i - 1] && yn[i] >= yn[i + 1]) cand.push(i); }
+            const yn = new Float64Array(n);
+            for (let i = 0; i < n; i++) yn[i] = (y[i] - ymin) / rng;
+            // O(N) monotonic-stack left and right minima for exact prominence
+            const leftMin = new Float64Array(n), rightMin = new Float64Array(n);
+            const sVal = new Float64Array(n), sMin = new Float64Array(n);
+            let sp = 0;
+            for (let i = 0; i < n; i++) {
+                const v = yn[i];
+                let cm = v;
+                while (sp > 0 && sVal[sp - 1] < v) { sp--; if (sMin[sp] < cm) cm = sMin[sp]; }
+                leftMin[i] = cm; sVal[sp] = v; sMin[sp] = cm; sp++;
+            }
+            sp = 0;
+            for (let i = n - 1; i >= 0; i--) {
+                const v = yn[i];
+                let cm = v;
+                while (sp > 0 && sVal[sp - 1] < v) { sp--; if (sMin[sp] < cm) cm = sMin[sp]; }
+                rightMin[i] = cm; sVal[sp] = v; sMin[sp] = cm; sp++;
+            }
             const peaks = [];
-            for (const i of cand) {
-                const h = yn[i];
-                let j = i - 1, leftMin = h;
-                while (j >= 0 && yn[j] < h) { if (yn[j] < leftMin) leftMin = yn[j]; j--; }
-                let k = i + 1, rightMin = h;
-                while (k < n && yn[k] < h) { if (yn[k] < rightMin) rightMin = yn[k]; k++; }
-                const prom = h - Math.max(leftMin, rightMin);
-                if (prom >= minProm) peaks.push({ i, prom });
+            for (let i = 1; i < n - 1; i++) {
+                if (yn[i] > yn[i - 1] && yn[i] >= yn[i + 1]) {
+                    const prom = yn[i] - (leftMin[i] > rightMin[i] ? leftMin[i] : rightMin[i]);
+                    if (prom >= minProm) peaks.push({ i, prom });
+                }
             }
             peaks.sort((a, b) => b.prom - a.prom);
             const kept = [];
@@ -3078,16 +3138,21 @@
         }
 
         function snipBackground(y, iterations = 40) {
-            let bg = [...y]; let n = bg.length;
-            let maxIter = Math.min(iterations, Math.floor(n / 2) - 1);
+            const n = y.length;
+            const maxIter = Math.min(iterations, Math.floor(n / 2) - 1);
             if (maxIter < 1) return new Array(n).fill(0);
+            let bg = Float64Array.from(y);
+            let buf = new Float64Array(n);
             for (let p = 1; p <= maxIter; p++) {
-                let temp = [...bg];
+                for (let i = 0; i < p; i++) buf[i] = bg[i];
                 for (let i = p; i < n - p; i++) {
-                    let val = (temp[i - p] + temp[i + p]) / 2.0; if (val < bg[i]) bg[i] = val;
+                    const avg = 0.5 * (bg[i - p] + bg[i + p]);
+                    buf[i] = avg < bg[i] ? avg : bg[i];
                 }
+                for (let i = n - p; i < n; i++) buf[i] = bg[i];
+                const tmp = bg; bg = buf; buf = tmp;
             }
-            return bg;
+            return Array.from(bg);
         }
 
         function updateChartCanvas() {
@@ -3129,61 +3194,64 @@
                 hovermode: tooltipEnabled ? 'x unified' : 'x', template: 'plotly_white', legend: { orientation: 'h', yanchor: 'bottom', y: 1.02, xanchor: 'right', x: 1 },
                 margin: { l: 60, r: 30, t: 80, b: 50 }, shapes: verticalShapes
             };
-            Plotly.newPlot('chart-container', traces, layout, { responsive: true, displaylogo: false });
+            Plotly.react('chart-container', traces, layout, { responsive: true, displaylogo: false });
 
             const chartDiv = document.getElementById('chart-container');
-            chartDiv.on('plotly_hover', function(data) {
-                if (data && data.points && data.points.length > 0) {
-                    currentMouseHoverX = data.points[0].x;
-                    peakIdHover(currentMouseHoverX); document.getElementById('cursor-bar').innerHTML = `Cursor Position: Raman shift = <b>${currentMouseHoverX.toFixed(2)} cm⁻¹</b>`;
-                }
-            });
-            chartDiv.on('plotly_unhover', function() { peakIdHide(); currentMouseHoverX = null; document.getElementById('cursor-bar').innerHTML = `Cursor Position: Raman shift = --`; });
-            chartDiv.on('plotly_click', function(plotlyData) {
-                // Pin the identification card so a long list can be read. Left
-                // button only: right-click marks a peak, and pinning there froze
-                // the card over the plot until the page was reloaded.
-                const peakIdBtn = plotlyData && plotlyData.event ? plotlyData.event.button : 0;
-                if (peakIdOn && !normalizationModeActive && peakIdBtn === 0) { peakIdPin(); }
+            if (!chartDiv._listenersBound) {
+                chartDiv._listenersBound = true;
+                chartDiv.on('plotly_hover', function(data) {
+                    if (data && data.points && data.points.length > 0) {
+                        currentMouseHoverX = data.points[0].x;
+                        peakIdHover(currentMouseHoverX); document.getElementById('cursor-bar').innerHTML = `Cursor Position: Raman shift = <b>${currentMouseHoverX.toFixed(2)} cm⁻¹</b>`;
+                    }
+                });
+                chartDiv.on('plotly_unhover', function() { peakIdHide(); currentMouseHoverX = null; document.getElementById('cursor-bar').innerHTML = `Cursor Position: Raman shift = --`; });
+                chartDiv.on('plotly_click', function(plotlyData) {
+                    // Pin the identification card so a long list can be read. Left
+                    // button only: right-click marks a peak, and pinning there froze
+                    // the card over the plot until the page was reloaded.
+                    const peakIdBtn = plotlyData && plotlyData.event ? plotlyData.event.button : 0;
+                    if (peakIdOn && !normalizationModeActive && peakIdBtn === 0) { peakIdPin(); }
 
-                if (normalizationModeActive && plotlyData && plotlyData.points && plotlyData.points.length > 0) {
-                    const xClick = plotlyData.points[0].x;
-                    let windowSize = parseFloat(document.getElementById('norm-span-input').value);
-                    if (isNaN(windowSize) || windowSize <= 0) { windowSize = 10; document.getElementById('norm-span-input').value = "10"; }
+                    if (normalizationModeActive && plotlyData && plotlyData.points && plotlyData.points.length > 0) {
+                        const xClick = plotlyData.points[0].x;
+                        let windowSize = parseFloat(document.getElementById('norm-span-input').value);
+                        if (isNaN(windowSize) || windowSize <= 0) { windowSize = 10; document.getElementById('norm-span-input').value = "10"; }
 
-                    const datasetKeys = Object.keys(persistentDatasets).filter(k => !k.startsWith("__fit_") && !k.startsWith("__ref_"));
-                    let willNormalize = false;
-                    datasetKeys.forEach(key => {
-                        const dataset = persistentDatasets[key]; let globalMax = -Infinity; let localPeakMax = -Infinity;
-                        for (let i = 0; i < dataset.angles.length; i++) {
-                            if (dataset.intensities[i] > globalMax) globalMax = dataset.intensities[i];
-                            if (dataset.angles[i] >= xClick - windowSize && dataset.angles[i] <= xClick + windowSize) {
-                                if (dataset.intensities[i] > localPeakMax) localPeakMax = dataset.intensities[i];
+                        const datasetKeys = Object.keys(persistentDatasets).filter(k => !k.startsWith("__fit_") && !k.startsWith("__ref_"));
+                        let willNormalize = false;
+                        datasetKeys.forEach(key => {
+                            const dataset = persistentDatasets[key]; let globalMax = -Infinity; let localPeakMax = -Infinity;
+                            for (let i = 0; i < dataset.angles.length; i++) {
+                                if (dataset.intensities[i] > globalMax) globalMax = dataset.intensities[i];
+                                if (dataset.angles[i] >= xClick - windowSize && dataset.angles[i] <= xClick + windowSize) {
+                                    if (dataset.intensities[i] > localPeakMax) localPeakMax = dataset.intensities[i];
+                                }
                             }
-                        }
-                        if (localPeakMax > 0 && localPeakMax !== -Infinity && localPeakMax >= (0.05 * globalMax)) willNormalize = true;
-                    });
-                    if (willNormalize) saveToHistory();
+                            if (localPeakMax > 0 && localPeakMax !== -Infinity && localPeakMax >= (0.05 * globalMax)) willNormalize = true;
+                        });
+                        if (willNormalize) saveToHistory();
 
-                    let normalizedAny = false;
-                    datasetKeys.forEach(key => {
-                        const dataset = persistentDatasets[key]; let globalMax = -Infinity; let localPeakMax = -Infinity;
-                        for (let i = 0; i < dataset.angles.length; i++) {
-                            if (dataset.intensities[i] > globalMax) globalMax = dataset.intensities[i];
-                            if (dataset.angles[i] >= xClick - windowSize && dataset.angles[i] <= xClick + windowSize) {
-                                if (dataset.intensities[i] > localPeakMax) localPeakMax = dataset.intensities[i];
+                        let normalizedAny = false;
+                        datasetKeys.forEach(key => {
+                            const dataset = persistentDatasets[key]; let globalMax = -Infinity; let localPeakMax = -Infinity;
+                            for (let i = 0; i < dataset.angles.length; i++) {
+                                if (dataset.intensities[i] > globalMax) globalMax = dataset.intensities[i];
+                                if (dataset.angles[i] >= xClick - windowSize && dataset.angles[i] <= xClick + windowSize) {
+                                    if (dataset.intensities[i] > localPeakMax) localPeakMax = dataset.intensities[i];
+                                }
                             }
-                        }
-                        if (localPeakMax > 0 && localPeakMax !== -Infinity && localPeakMax >= (0.05 * globalMax)) {
-                            for (let i = 0; i < dataset.intensities.length; i++) dataset.intensities[i] = dataset.intensities[i] / localPeakMax;
-                            normalizedAny = true;
-                        }
-                    });
-                    if (normalizedAny) { clearFittedModelsCache(); updateChartCanvas(); }
-                    normalizationModeActive = false; const btn = document.getElementById('btn-normalize-toggle');
-                    btn.innerText = "⚖️ Normalize to Peak"; btn.classList.remove('active');
-                }
-            });
+                            if (localPeakMax > 0 && localPeakMax !== -Infinity && localPeakMax >= (0.05 * globalMax)) {
+                                for (let i = 0; i < dataset.intensities.length; i++) dataset.intensities[i] = dataset.intensities[i] / localPeakMax;
+                                normalizedAny = true;
+                            }
+                        });
+                        if (normalizedAny) { clearFittedModelsCache(); updateChartCanvas(); }
+                        normalizationModeActive = false; const btn = document.getElementById('btn-normalize-toggle');
+                        btn.innerText = "⚖️ Normalize to Peak"; btn.classList.remove('active');
+                    }
+                });
+            }
         }
 
         function renderPlaceholderCanvas() {
@@ -3192,7 +3260,7 @@
                 template: 'plotly_white', margin: { l: 60, r: 30, t: 40, b: 50 },
                 annotations: [{ text: "No spectra loaded. Use the control panel to browse files.", xref: "paper", yref: "paper", x: 0.5, y: 0.5, showarrow: false, font: { size: 14, color: "#6c757d", italic: true } }]
             };
-            Plotly.newPlot('chart-container', [], layout, { responsive: true, displaylogo: false });
+            Plotly.react('chart-container', [], layout, { responsive: true, displaylogo: false });
         }
 
         function cropToView() {

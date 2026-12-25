@@ -81,9 +81,14 @@ def _synth_profile(tth, inten):
     """Gaussian-broadens a peak list onto a 2-theta grid for display/overlay."""
     x = np.arange(SYNTH_MIN, SYNTH_MAX + SYNTH_STEP, SYNTH_STEP)
     y = np.zeros_like(x)
+    pad = 6.0 * SYNTH_SIGMA
+    n = x.size
     for c, h in zip(tth, inten):
-        y += h * np.exp(-((x - c) / SYNTH_SIGMA) ** 2)
-    if y.max() > 0:
+        i0 = max(0, int(np.floor((c - pad - SYNTH_MIN) / SYNTH_STEP)))
+        i1 = min(n, int(np.ceil((c + pad - SYNTH_MIN) / SYNTH_STEP)) + 1)
+        if i1 > i0:
+            y[i0:i1] += h * np.exp(-((x[i0:i1] - c) / SYNTH_SIGMA) ** 2)
+    if y.size and y.max() > 0:
         y = y / y.max() * 100.0
     return x.astype(np.float32), y.astype(np.float32)
 
