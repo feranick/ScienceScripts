@@ -155,25 +155,27 @@ existing loaders), `cod_id`, `url`, `cod_url`, `peaks`, `mineral`, `formula`,
 
 ## 2. Python app (`raman_plotter.py`)
 
-New **🔬 ROD** panel (below RRUFF), with a **Source** radio:
+ROD lives inside the unified **🔬 Reference Databases** panel alongside RRUFF
+and any other `.h5` libraries. Open **Manage sources** (▾) to add libraries or
+switch the **ROD online** radio:
 
-- **Offline .h5** — add one or more baked libraries and work fully offline:
-  search, overlay, and instant peak-matching against the union of active
-  libraries.
-- **Online** — search queries `solsa.crystallography.net` directly and *Overlay
-  Selected* downloads that spectrum (cached in `~/.raman_plotter_rod/`). No
-  library file needed. Peak matching also works here, against a narrowed subset
-  — see below.
+- **Offline only** — add one or more baked `.h5` libraries via **📚 Add .h5
+  librar(ies)…** and work fully offline: search, overlay, and instant peak
+  matching across the union of all enabled sources.
+- **Query ROD** — search also queries `solsa.crystallography.net` directly and
+  *Overlay* downloads that spectrum (cached in `~/.raman_plotter_rod/`). No
+  library file needed. Online peak matching is available via **🎯 Match ROD
+  Online (uses query)** against a narrowed subset — see below.
 
-**Multi-library manager**, same as the XRD tool's COD panel. Load several
-libraries, tick which are **active**; search/overlay/match use only the active
-set. Each row has a checkbox and an ❌ to remove it. The set is remembered
-across launches in `~/.raman_plotter_rod_libraries.json` and re-loaded
-automatically.
+**Multi-library manager.** Load several `.h5` libraries (ROD, Open Specy, RRUFF)
+and tick which sources are active in the source list; ❌ removes a library. The
+set is remembered across launches in `~/.raman_plotter_rod_libraries.json` and
+re-loaded automatically.
 
-The match window ranks candidates by band alignment and offers **🔗 Open ROD
-Page(s)**, **⬡ Open Linked COD Structure(s)** (for entries with a COD
-cross-reference), and **➕ Overlay Selected Match(es)**. Overlay labels in the
+The match window ranks candidates by band alignment and lets you double-click or
+click **🔗 Open Page(s)** to open the source page, and **➕ Overlay Selected
+Match(es)** to plot them. Online ROD matches also offer **⬡ Open Linked COD
+Structure(s)** when a cross-linked COD entry is present. Overlay labels in the
 Layers panel link to the ROD page.
 
 ### Online peak matching — narrow, then scan
@@ -211,15 +213,17 @@ yourself repeatedly scanning the same corner of ROD, bake that subset into an
 
 ## 3. Browser app (`raman_plotter.html`)
 
-New **🔬 ROD** panel (below RRUFF), offline only, for the CORS reason above.
-**📚 Add ROD .h5 Library** reads baked files in-browser via h5wasm — the same
-mechanism the RRUFF panel uses. Like the Python app it is a multi-library
-manager: add several, tick which are active, remove with ❌; search / overlay /
-match use the union of active libraries.
+ROD is integrated into the unified **🔬 Reference Databases** panel, offline
+only, for the CORS reason above. Open **Manage sources** (▾) and click
+**📚 Add .h5 librar(ies)** to read baked files in-browser via h5wasm — the same
+doorway used for RRUFF and Open Specy libraries. Add several, tick which are
+active, remove with ❌; search, overlay, hover peak-ID, and match all run over
+the union of enabled sources.
 
-The set *and the files* are cached in IndexedDB and restored on the next visit.
-A `rod_raman_library.h5` placed next to the page (or `?rodlib=<url>`) auto-loads
-on first run.
+The library list *and the files* (up to 300 MB) are cached in IndexedDB and
+restored on the next visit. A `rod_raman_library.h5` placed next to the page
+(or listed in `libraries.json`, or passed via `?rodlib=<url>`) is offered for
+one-click loading on first run.
 
 ## Notes / limitations
 

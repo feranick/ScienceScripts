@@ -50,7 +50,6 @@ dependencies = [
     "scipy>=1.7",
     "matplotlib>=3.5",
     "h5py>=3.0",
-    "pandas>=1.3",
 ]
 
 [project.optional-dependencies]
@@ -126,6 +125,7 @@ only-include = [
 [tool.hatch.build.targets.sdist]
 include = [
     "src/sciencescripts/",
+    "src/web/",
     "src/XRD/",
     "src/Raman/",
     "src/FTIR/",

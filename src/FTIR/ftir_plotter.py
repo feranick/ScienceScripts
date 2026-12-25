@@ -1,7 +1,6 @@
 import os
-import io
 import re
-import zipfile
+import sys
 import threading
 import json
 import urllib.parse
@@ -15,15 +14,83 @@ import numpy as np
 from matplotlib.figure import Figure
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
 from scipy.optimize import curve_fit
-from scipy.signal import savgol_filter, find_peaks
 
-# HDF5 support for the optional RRUFF .h5 reference library. Optional so the app still launches
-# if h5py is not installed; the user is told how to add it on first use.
 try:
-    import h5py
-    H5_AVAILABLE = True
+    from sciencescripts._math import (
+        detect_reference_peaks,
+        gaussian_profile,
+        multi_gaussian_composite,
+        peak_id_summary,
+        peak_index_at,
+        peak_index_build,
+        peak_index_narrow,
+        peak_index_rank,
+        peak_match_candidates,
+        peak_match_exclusive,
+        peak_match_score,
+        snip_background,
+        synthesize_spectral_profile,
+    )
+    from sciencescripts._jcamp import (
+        _asdf_expand,
+        _asdf_tokenize,
+        parse_jcamp_dx,
+        parse_two_column_text as _parse_two_column_text,
+    )
+    from sciencescripts._h5lib import (
+        H5_AVAILABLE,
+        atomic_write_text,
+        decode_attr as _decode,
+        entry_readable,
+        flat_entries,
+        flat_is_flat,
+        flat_string_col,
+        load_generic_library,
+        load_rruff_library,
+        rruff_url,
+        sniff_library_kind,
+    )
+    from sciencescripts._base_gui import BaseSpectroscopyPlotterGUI
 except ImportError:
-    H5_AVAILABLE = False
+    sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+    from sciencescripts._math import (
+        detect_reference_peaks,
+        gaussian_profile,
+        multi_gaussian_composite,
+        peak_id_summary,
+        peak_index_at,
+        peak_index_build,
+        peak_index_narrow,
+        peak_index_rank,
+        peak_match_candidates,
+        peak_match_exclusive,
+        peak_match_score,
+        snip_background,
+        synthesize_spectral_profile,
+    )
+    from sciencescripts._jcamp import (
+        _asdf_expand,
+        _asdf_tokenize,
+        parse_jcamp_dx,
+        parse_two_column_text as _parse_two_column_text,
+    )
+    from sciencescripts._h5lib import (
+        H5_AVAILABLE,
+        atomic_write_text,
+        decode_attr as _decode,
+        entry_readable,
+        flat_entries,
+        flat_is_flat,
+        flat_string_col,
+        load_generic_library,
+        load_rruff_library,
+        rruff_url,
+        sniff_library_kind,
+    )
+    from sciencescripts._base_gui import BaseSpectroscopyPlotterGUI
+
+if H5_AVAILABLE:
+    import h5py
 
 # ==========================================
 # GLOBAL CONFIGURATIONS & CONSTANTS
@@ -62,44 +129,6 @@ NIST_UA = ("Mozilla/5.0 (compatible; FTIR-Plotter/1.0; "
 SDBS_SEARCH_URL = "https://sdbs.db.aist.go.jp/sdbs/cgi-bin/cre_index.cgi"
 
 
-# ==========================================
-# MATHEMATICAL FUNCTION CODES
-# ==========================================
-
-def gaussian_profile(x, amp, cent, wid):
-    """Single Gaussian band: amp * exp(-((x-cent)/wid)^2)."""
-    return amp * np.exp(-((x - cent) / wid) ** 2)
-
-def multi_gaussian_composite(x, *params):
-    """Sum of several Gaussian bands (params flattened as amp, cent, wid triplets)."""
-    y = np.zeros_like(x, dtype=float)
-    for i in range(0, len(params), 3):
-        amp = params[i]
-        cent = params[i+1]
-        wid = params[i+2]
-        y += gaussian_profile(x, amp, cent, wid)
-    return y
-
-def detect_reference_peaks(x, y, max_peaks=40, min_prominence=0.04):
-    """Detects the most prominent band positions (cm-1) in a reference spectrum.
-    Intensities are min-max normalized so the prominence threshold is scale-free."""
-    x = np.asarray(x, dtype=float)
-    y = np.asarray(y, dtype=float)
-    if len(y) < 5:
-        return np.array([])
-    rng = np.ptp(y)
-    if rng <= 0:
-        return np.array([])
-    yn = (y - y.min()) / rng
-    peaks, props = find_peaks(yn, prominence=min_prominence, distance=3)
-    if len(peaks) == 0:
-        return np.array([])
-    proms = props.get('prominences', np.ones(len(peaks)))
-    order = np.argsort(proms)[::-1][:max_peaks]
-    return np.sort(x[peaks[order]])
-
-
-
 # ---- Peak identification on hover: per-app display settings ----------------
 PEAKID_UNIT = "cm⁻¹"
 PEAKID_AXIS = "Wavenumber"
@@ -111,318 +140,10 @@ PEAKID_NAME_CAP = 200          # above this, show counts but no names
 PEAKID_TOP_SHOW = 6
 PEAKID_MAX_POSITIONS = 40_000_000
 
-def peak_index_build(sources, skip_kinds=('online',)):
-    """Flatten every reference band into one sorted float32 position array."""
-    entries, pos_parts, counts = [], [], []
-    for s in sources:
-        # 'online' sources carry no entries list; the raw-.txt 'folder' kind that
-        # also had to be skipped here was removed in 2026.07.28.6.
-        if s.get('kind') in skip_kinds:
-            continue
-        skind = s.get('kind', '')
-        slabel = s.get('label', '')
-        skey = s.get('key', '')
-        for e in (s.get('entries') or []):
-            raw = e.get('peaks')
-            if raw is None:
-                continue
-            p = np.asarray(raw, dtype=np.float32)
-            if p.size:
-                if not np.all(np.isfinite(p)):
-                    p = p[np.isfinite(p)]
-            if not p.size:
-                continue
-            entries.append({'rec': e, 'label': slabel, 'key': skey, 'kind': skind})
-            pos_parts.append(p)
-            counts.append(p.size)
-    if not entries:
-        return None
-    pos = np.concatenate(pos_parts)
-    ent = np.repeat(np.arange(len(entries), dtype=np.int32), counts)
-    order = np.argsort(pos, kind='quicksort')
-    pos_sorted = pos[order]
-    return {'pos': pos_sorted, 'ent': ent[order], 'entries': entries,
-            'n_peaks': int(pos_sorted.size),
-            'xlo': float(pos_sorted[0]), 'xhi': float(pos_sorted[-1])}
-
-def peak_index_at(idx, x, tol):
-    """Entry indices with at least one band within tol of x (sorted, unique)."""
-    if not idx:
-        return np.empty(0, dtype=np.int32)
-    lo = int(np.searchsorted(idx['pos'], x - tol, side='left'))
-    hi = int(np.searchsorted(idx['pos'], x + tol, side='right'))
-    if hi <= lo:
-        return np.empty(0, dtype=np.int32)
-    return np.unique(idx['ent'][lo:hi])
-
-def peak_match_candidates(idx, exp_peaks, tolerance):
-    """Union of entry indices matching at least one experimental peak within tolerance."""
-    if not idx or not exp_peaks:
-        return np.empty(0, dtype=np.int32)
-    tol_pad = float(tolerance) + 1e-4
-    parts = [peak_index_at(idx, float(ex), tol_pad) for ex in exp_peaks]
-    non_empty = [p for p in parts if p.size]
-    if not non_empty:
-        return np.empty(0, dtype=np.int32)
-    if len(non_empty) == 1:
-        return non_empty[0]
-    return np.unique(np.concatenate(non_empty))
-
-def peak_index_narrow(idx, marked, tol):
-    """References still consistent with every peak marked so far."""
-    if not idx:
-        return np.empty(0, dtype=np.int32)
-    keep = None
-    for mx in marked:
-        hits = peak_index_at(idx, mx, tol)
-        keep = hits if keep is None else np.intersect1d(keep, hits, assume_unique=True)
-        if keep.size == 0:
-            break
-    if keep is None:
-        keep = np.arange(len(idx['entries']), dtype=np.int32)
-    return keep
-
-def peak_index_rank(idx, ids, query, tol):
-    """Rank a small candidate set.
-
-    Strength is the mean relative height of the bands that line up with the
-    query, so a reference whose MAJOR bands are the ones you marked outranks one
-    where they are minor shoulders.
-    """
-    out = []
-    for ei in ids:
-        e = idx['entries'][int(ei)]['rec']
-        # `or []` would raise here: h5py hands back numpy arrays, whose truth
-        # value is ambiguous. Test explicitly against None.
-        raw = e.get('peaks')
-        p = np.asarray(raw if raw is not None else [], dtype=float)
-        it = e.get('intensities')
-        it = np.asarray(it, dtype=float) if it is not None and len(it) == p.size else None
-        mx = float(np.nanmax(it)) if it is not None and it.size else 0.0
-        matched, strength = 0, 0.0
-        for q in query:
-            if not p.size:
-                continue
-            k = int(np.argmin(np.abs(p - q)))
-            if abs(p[k] - q) <= tol:
-                matched += 1
-                strength += (it[k] / mx) if (it is not None and mx > 0 and np.isfinite(it[k])) else 1.0
-        out.append({'ei': int(ei), 'matched': matched,
-                    'strength': (strength / matched) if matched else 0.0,
-                    'name': e.get('name') or '(unnamed)', 'id': e.get('id') or '',
-                    'formula': e.get('formula') or '',
-                    'source': e.get('source') or idx['entries'][int(ei)]['label'] or ''})
-    # Deterministic: name breaks ties so the list is stable and testable.
-    out.sort(key=lambda r: (-r['matched'], -r['strength'], r['name']))
-    # COD carries several entries for one phase, so an uncollapsed list showed
-    # "Iron Fe" three times and wasted half the card. Collapse by name+formula,
-    # keeping the best-ranked representative, and record how many entries it
-    # stands for so the "+N more" arithmetic stays honest.
-    seen, collapsed = {}, []
-    for r in out:
-        k = '%s\x00%s' % (r['name'], r['formula'])
-        if k not in seen:
-            r['count'] = 1
-            seen[k] = len(collapsed)
-            collapsed.append(r)
-        else:
-            collapsed[seen[k]]['count'] += 1
-    return collapsed
-
-def peak_id_summary(idx, base, marked, x, tol, name_cap=200):
-    """The readout for one hovered position.
-
-    `base` is the narrowed set for the already-marked peaks; this adds only the
-    hovered one, so the caller can show before -> after.
-    """
-    if not idx:
-        return None
-    total = len(idx['entries'])
-    hits = peak_index_at(idx, x, tol)
-    # Hovering a band you already marked adds no information; say so rather than
-    # showing an unchanged count as though it were a narrowing step.
-    already = any(abs(m - x) <= tol for m in marked)
-    if base is None:
-        base = np.arange(total, dtype=np.int64)
-    inter = np.intersect1d(base, hits, assume_unique=True)
-    after = int(inter.size)
-    query = list(marked) if already else list(marked) + [x]
-    top = peak_index_rank(idx, inter[:name_cap], query, tol) if 0 < after <= name_cap else []
-    return {'x': float(x), 'before': int(base.size), 'after': after, 'total': total,
-            'already': already, 'at_all': int(hits.size),
-            'common_frac': (hits.size / total) if total else 0.0,
-            'top': top, 'capped': after > name_cap, 'name_cap': name_cap}
-
-
-def flat_is_flat(f):
-    """True when an open h5py.File uses the consolidated layout."""
-    if 'peaks_all' in f and 'offsets' in f:
-        return True
-    schema = f.attrs.get('schema', '')
-    if isinstance(schema, bytes):
-        schema = schema.decode('utf-8', errors='replace')
-    return str(schema) == 'flat'
-
-def flat_string_col(f, name, count, decode):
-    """One metadata column as a list of str, or None when absent."""
-    if name not in f:
-        return None
-    raw = f[name][:]
-    out = [decode(v) for v in raw]
-    if len(out) != count:
-        return None
-    return out
-
-def flat_entries(f, file_source, decode, url_for=None, id_keys=('id',)):
-    """Entry dicts in the same shape the group-per-entry loaders return.
-
-    Peaks are numpy views into the two big arrays, so the whole library is two
-    reads rather than two per entry -- which is also why loading is seconds
-    instead of minutes for a 195k-entry set.
-    """
-    import numpy as _np
-
-    peaks_all = _np.asarray(f['peaks_all'][:], dtype=_np.float32)
-    inten_all = _np.asarray(f['inten_all'][:], dtype=_np.float32) if 'inten_all' in f else None
-    empty_f32 = _np.zeros(0, dtype=_np.float32)
-    offs = _np.asarray(f['offsets'][:], dtype='int64')
-    n = int(offs.size) - 1
-    if n < 0:
-        return []
-
-    groups = flat_string_col(f, 'group', n, decode)
-    names = flat_string_col(f, 'name', n, decode)
-    forms = flat_string_col(f, 'formula', n, decode)
-    ids = flat_string_col(f, 'id', n, decode)
-    urls = flat_string_col(f, 'url', n, decode)
-    sgs = flat_string_col(f, 'sg', n, decode)
-
-    entries = []
-    for i in range(n):
-        lo, hi = int(offs[i]), int(offs[i + 1])
-        ident = (ids[i] if ids else str(i)) or str(i)
-        entries.append({
-            # the source group name when the file records it, else the id
-            'group': (groups[i] if groups else '') or ident,
-            'name': (names[i] if names else '') or ident,
-            'id': ident,
-            'source': file_source,
-            'formula': (forms[i] if forms else ''),
-            'sg': (sgs[i] if sgs else ''),
-            'url': (urls[i] if urls else '') or (url_for(ident) if url_for else ''),
-            'peaks': peaks_all[lo:hi],
-            'intensities': (inten_all[lo:hi] if inten_all is not None
-                            else empty_f32),
-        })
-    return entries
-
-
-def peak_match_score(reference_peaks, experimental_peaks, tolerance):
-    """Figure-of-merit for how well a reference's peaks explain the marked peaks.
-    Returns (score_percent, average_closeness, matched_count)."""
-    ref = np.asarray(reference_peaks, dtype=float)
-    exp = np.asarray(experimental_peaks, dtype=float)
-    if exp.size == 0 or ref.size == 0:
-        return 0.0, float(tolerance), 0
-    deltas = np.min(np.abs(ref[None, :] - exp[:, None]), axis=1)
-    hits = deltas <= tolerance
-    matched = int(np.count_nonzero(hits))
-    cumulative = float(np.sum(np.where(hits, deltas, tolerance)))
-    return (matched / exp.size) * 100.0, cumulative / exp.size, matched
-
-
-def peak_match_exclusive(reference_peaks, reference_intensities, experimental_peaks,
-                         tolerance, xmin=None, xmax=None, floor_frac=0.05):
-    """Exclusive match: reward explaining the marked peaks AND nothing else.
-
-    `peak_match_score` measures *recall* -- what fraction of the marked peaks the
-    reference explains. It says nothing about peaks the reference has that were
-    not marked, so a busy spectrum containing the marked peaks by coincidence
-    ranks as highly as the real phase.
-
-    This adds *precision*: what fraction of the reference's OBSERVABLE peaks were
-    marked. Observable matters, or every correct answer would be penalised for
-    peaks that could not have been seen:
-      * peaks outside [xmin, xmax] (the measured range) are excluded, and
-      * peaks below `floor_frac` of that reference's strongest peak are excluded,
-        being below a realistic noise floor.
-
-    Returns (score, avg, matched, recall, precision, extra, considered, have_int)
-    where `score` is the F1 of recall and precision, so a reference full of
-    unexplained strong peaks sinks even when it contains everything marked.
-    """
-    ref = np.asarray(reference_peaks, dtype=float)
-    exp = np.asarray(experimental_peaks, dtype=float)
-
-    inten = None
-    if reference_intensities is not None:
-        inten = np.asarray(reference_intensities, dtype=float)
-        if inten.size != ref.size:
-            inten = None
-    have_int = inten is not None
-
-    if ref.size == 0:
-        return (0.0, float(tolerance), 0, 0.0, 0.0, 0, 0, have_int)
-
-    obs = np.ones(ref.size, dtype=bool)
-    if xmin is not None:
-        obs &= (ref >= xmin) & (ref <= xmax)
-    if have_int and inten.size:
-        obs &= (inten >= float(np.max(inten)) * floor_frac)
-    considered = int(np.count_nonzero(obs))
-
-    if exp.size == 0:
-        return (0.0, float(tolerance), 0, 0.0, 0.0, considered, considered, have_int)
-
-    diff = np.abs(ref[:, None] - exp[None, :])
-    exp_deltas = np.min(diff, axis=0)
-    exp_hits = exp_deltas <= tolerance
-    matched = int(np.count_nonzero(exp_hits))
-    avg = float(np.sum(np.where(exp_hits, exp_deltas, tolerance))) / exp.size
-    recall = matched / exp.size
-
-    if considered:
-        ref_deltas = np.min(diff[obs], axis=1)
-        explained = int(np.count_nonzero(ref_deltas <= tolerance))
-        precision = explained / considered
-    else:
-        explained = 0
-        precision = 0.0
-
-    f1 = (2 * recall * precision / (recall + precision)) if (recall + precision) else 0.0
-    return (f1 * 100.0, avg, matched, recall * 100.0, precision * 100.0,
-            considered - explained, considered, have_int)
-
-
-def snip_background(y, iterations=40):
-    """Estimates a smooth baseline (fluorescence/background) using the SNIP algorithm."""
-    bg = np.array(y, dtype=float)
-    n = len(bg)
-    max_iter = min(iterations, int(n / 2) - 1)
-    if max_iter < 1:
-        return np.zeros_like(bg)
-    buf = bg.copy()
-    for p in range(1, max_iter + 1):
-        buf[:p] = bg[:p]
-        buf[-p:] = bg[-p:]
-        np.minimum(bg[p:-p], (bg[:-2*p] + bg[2*p:]) * 0.5, out=buf[p:-p])
-        bg, buf = buf, bg
-    return bg
-
 
 # ==========================================
 # PARSING ENGINE CORE LOGIC
 # ==========================================
-
-def _decode(val):
-    """Normalizes an HDF5 attribute (bytes / numpy bytes / array) to a clean str."""
-    if isinstance(val, bytes):
-        return val.decode('utf-8', errors='replace').rstrip('\x00').strip()
-    if isinstance(val, np.ndarray):
-        return _decode(val.tolist())
-    if isinstance(val, (list, tuple)) and val:
-        return _decode(val[0])
-    return str(val).strip()
 
 
 def load_raman_data(file_path):
@@ -445,182 +166,6 @@ def load_raman_data(file_path):
         return _load_two_column(file_path, base_id)
     else:
         raise ValueError(f"Unsupported file extension: {ext}")
-
-
-# --- JCAMP-DX ---------------------------------------------------------------
-# One parser for every JCAMP source the app touches: instrument exports
-# (Thermo Nicolet, Bruker), NIST WebBook downloads, SDBS downloads, and ROD.
-# Handles both data forms and ASDF compression, which vendors and NIST both
-# use and a naive whitespace split silently mis-reads.
-
-_ASDF_SQZ = {'@': '0', 'A': '1', 'B': '2', 'C': '3', 'D': '4', 'E': '5',
-             'F': '6', 'G': '7', 'H': '8', 'I': '9',
-             'a': '-1', 'b': '-2', 'c': '-3', 'd': '-4', 'e': '-5',
-             'f': '-6', 'g': '-7', 'h': '-8', 'i': '-9'}
-_ASDF_DIF = {'%': '0', 'J': '1', 'K': '2', 'L': '3', 'M': '4', 'N': '5',
-             'O': '6', 'P': '7', 'Q': '8', 'R': '9',
-             'j': '-1', 'k': '-2', 'l': '-3', 'm': '-4', 'n': '-5',
-             'o': '-6', 'p': '-7', 'q': '-8', 'r': '-9'}
-_ASDF_DUP = {'S': '1', 'T': '2', 'U': '3', 'V': '4', 'W': '5', 'X': '6',
-             'Y': '7', 'Z': '8', 's': '9'}
-_AFFN_NUM = re.compile(r'^[+-]?(?:\d+\.?\d*|\.\d+)(?:[EeDd][+-]?\d+)?$')
-
-
-def _asdf_tokenize(line, has_asdf=True):
-    """Splits a JCAMP data line into (kind, text) tokens.
-    kind is 'num' (AFFN/PAC), 'dif' or 'dup'."""
-    if not has_asdf:
-        raw_parts = [p for p in re.split(r'[\s,;]+', line.strip()) if p]
-        if raw_parts and all(_AFFN_NUM.match(p) for p in raw_parts):
-            return [('num', p.replace('D', 'E').replace('d', 'e')) for p in raw_parts]
-
-    toks, cur, kind, from_asdf = [], '', None, False
-    n = len(line)
-
-    def flush():
-        nonlocal cur, kind, from_asdf
-        if cur not in ('', '-', '+'):
-            toks.append((kind or 'num', cur))
-        cur, kind, from_asdf = '', None, False
-
-    i = 0
-    while i < n:
-        ch = line[i]
-        # Scientific notation inside an AFFN token must be checked before _ASDF_SQZ
-        # (since 'E' and 'e' are also SQZ digits).
-        if (not from_asdf and ch in 'eEdD' and cur
-                and (cur[-1].isdigit() or cur[-1] == '.')):
-            nxt = line[i + 1] if i + 1 < n else ''
-            nxt2 = line[i + 2] if i + 2 < n else ''
-            if (nxt in '+-' and nxt2.isdigit()) or ('.' in cur and nxt.isdigit() and not has_asdf):
-                cur += 'E'
-                if nxt in '+-':
-                    cur += nxt
-                    i += 2
-                    continue
-                i += 1
-                continue
-        if ch in _ASDF_SQZ:
-            flush(); cur, kind, from_asdf = _ASDF_SQZ[ch], 'num', True
-        elif ch in _ASDF_DIF:
-            flush(); cur, kind, from_asdf = _ASDF_DIF[ch], 'dif', True
-        elif ch in _ASDF_DUP:
-            flush(); cur, kind, from_asdf = _ASDF_DUP[ch], 'dup', True
-        elif ch in '+-':
-            flush(); cur, kind, from_asdf = ('' if ch == '+' else '-'), 'num', False
-        elif ch.isdigit() or ch == '.':
-            if kind is None:
-                kind = 'num'
-            cur += ch
-        else:
-            flush()
-        i += 1
-    flush()
-    return toks
-
-
-def _asdf_expand(tokens):
-    """Reconstructs the Y values of one line. Returns (values, ended_in_dif)."""
-    ys, last_dif, ended_dif = [], None, False
-    for kind, text in tokens:
-        try:
-            val = float(text)
-        except ValueError:
-            continue
-        if kind == 'dup':
-            if not ys:
-                continue
-            for _ in range(int(val) - 1):
-                ys.append(ys[-1] + last_dif if last_dif is not None else ys[-1])
-        elif kind == 'dif':
-            if not ys:
-                continue
-            last_dif = val
-            ys.append(ys[-1] + val)
-            ended_dif = True
-        else:
-            ys.append(val)
-            last_dif, ended_dif = None, False
-    return ys, ended_dif
-
-
-def parse_jcamp_dx(text):
-    """Parses a JCAMP-DX spectrum. Returns (x, y, header).
-
-    Supports:
-      * ##XYDATA=(X++(Y..Y))   equidistant ordinates, AFFN/PAC/SQZ/DIF/DUP
-      * ##XYPOINTS=(XY..XY)    explicit point pairs (ROD, some SDBS exports)
-    """
-    header, data_lines = {}, []
-    block, collecting = None, False
-    for line in text.splitlines():
-        m = re.match(r'^\s*##\s*([^=]+?)\s*=\s*(.*)$', line)
-        if m:
-            key, val = m.group(1).strip().upper(), m.group(2).strip()
-            header[key] = val
-            if key in ('XYDATA', 'XYPOINTS', 'PEAK TABLE', 'DATA TABLE'):
-                block, collecting = (key, val.upper()), True
-            else:
-                collecting = False      # trailing headers close the data run
-            continue
-        if collecting and line.strip():
-            data_lines.append(line)
-
-    if not data_lines or block is None:
-        raise ValueError("No ##XYDATA / ##XYPOINTS block found in JCAMP file.")
-
-    def _num(k, default=None):
-        try:
-            return float(str(header[k]).replace('D', 'E').replace('d', 'e'))
-        except (KeyError, ValueError, TypeError):
-            return default
-
-    xfactor = _num('XFACTOR', 1.0) or 1.0
-    yfactor = _num('YFACTOR', 1.0) or 1.0
-    kind, form = block
-
-    if kind in ('XYPOINTS', 'PEAK TABLE', 'DATA TABLE') or 'XY..XY' in form:
-        nums = [float(t.replace('D', 'E').replace('d', 'e'))
-                for t in re.findall(r'[-+]?\d*\.?\d+(?:[EeDd][-+]?\d+)?',
-                                    " ".join(data_lines))]
-        if len(nums) % 2:
-            nums = nums[:-1]
-        if len(nums) < 4:
-            raise ValueError("Too few data points in JCAMP file.")
-        arr = np.asarray(nums, dtype=float).reshape(-1, 2)
-        x, y = arr[:, 0] * xfactor, arr[:, 1] * yfactor
-    else:
-        has_asdf = any(re.search(r'[@A-CF-Za-cf-z%]', ln) for ln in data_lines)
-        ys, prev_dif = [], False
-        for raw in data_lines:
-            toks = _asdf_tokenize(raw, has_asdf=has_asdf)
-            if not toks:
-                continue
-            line_ys, ended_dif = _asdf_expand(toks[1:])   # toks[0] is the abscissa
-            if prev_dif and ys and line_ys and abs(line_ys[0] - ys[-1]) <= max(1e-6, 1e-4 * abs(ys[-1])):
-                line_ys = line_ys[1:]      # DIF Y-check value, not a data point
-            ys.extend(line_ys)
-            prev_dif = ended_dif
-        if len(ys) < 2:
-            raise ValueError("No numeric data parsed from JCAMP file.")
-        y = np.asarray(ys, dtype=float) * yfactor
-        n = len(y)
-        firstx, lastx, deltax = _num('FIRSTX'), _num('LASTX'), _num('DELTAX')
-        # FIRSTX/LASTX are already in final units; only raw abscissas take XFACTOR.
-        if firstx is not None and lastx is not None and n > 1:
-            x = np.linspace(firstx, lastx, n)
-        elif firstx is not None and deltax is not None:
-            x = firstx + np.arange(n) * deltax
-        else:
-            x = np.arange(n, dtype=float)
-
-    order = np.argsort(x)                  # IR is usually written high->low
-    x, y = x[order], y[order]
-    good = np.isfinite(x) & np.isfinite(y)
-    x, y = x[good], y[good]
-    if x.size < 2:
-        raise ValueError("Fewer than 2 finite points in JCAMP file.")
-    return x, y, header
 
 
 def _load_jcamp(file_path, base_id):
@@ -650,134 +195,13 @@ def _load_two_column(file_path, base_id):
     return [{'x': x, 'y': y, 'label': label}]
 
 
-def _parse_two_column_text(text, base_id):
-    """Shared parser for two-column / RRUFF text. Returns (x, y, label)."""
-    x_list, y_list = [], []
-    rruff_name, rruff_id = None, None
-    for raw in text.splitlines():
-        line = raw.strip()
-        if not line:
-            continue
-        if line.startswith('##') or line.startswith('#'):
-            m = re.match(r'##?\s*([A-Za-z ]+)\s*=\s*(.*)', line)
-            if m:
-                key = m.group(1).strip().upper(); val = m.group(2).strip()
-                if key == 'NAMES' and val:
-                    rruff_name = val
-                elif key == 'RRUFFID' and val:
-                    rruff_id = val
-            continue
-        for sep in (',', '\t', ';'):
-            if sep in line:
-                parts = line.split(sep)
-                break
-        else:
-            parts = line.split()
-        if len(parts) < 2:
-            continue
-        try:
-            xv = float(parts[0]); yv = float(parts[1])
-        except ValueError:
-            continue  # stray header/comment row
-        x_list.append(xv); y_list.append(yv)
-
-    if rruff_name:
-        label = f"RRUFF: {rruff_name}" + (f" ({rruff_id})" if rruff_id else "")
-    else:
-        label = base_id
-    x = np.array(x_list, dtype=float)
-    y = np.array(y_list, dtype=float)
-    if x.size > 1:
-        order = np.argsort(x)
-        x, y = x[order], y[order]
-    return x, y, label
-
-
 # ==========================================
 # RRUFF REFERENCE DATABASE (download / cache / search)
 # ==========================================
 
-def entry_readable(grp, names=('peaks', 'intensities')):
-    """True when the named datasets in this group can actually be read."""
-    for nm in names:
-        if nm not in grp:
-            continue
-        try:
-            grp[nm][:]
-        except (OSError, ValueError, KeyError, TypeError):
-            return False
-    return True
-
-
-def sniff_library_kind(path):
-    """Which of our schemas is this .h5? -> 'flat' | 'rruff' | 'library' | None."""
-    if not H5_AVAILABLE:
-        return None
-    try:
-        with h5py.File(path, 'r') as f:
-            if 'peaks_all' in f and 'offsets' in f:
-                return 'flat'
-            if 'spectra' not in f:
-                return None
-            fmt = f.attrs.get('Format', f.attrs.get('format', ''))
-            if isinstance(fmt, bytes):
-                fmt = fmt.decode('utf-8', errors='replace')
-            if 'rruff' in str(fmt).lower():
-                return 'rruff'
-            for nm in list(f['spectra'].keys())[:8]:
-                g = f['spectra'][nm]
-                if 'peaks' in g:                       # dataset -> library schema
-                    return 'library'
-                if 'peaks' in g.attrs and 'x' in g:    # attribute + curve -> RRUFF
-                    return 'rruff'
-            return 'library'
-    except (OSError, ValueError, KeyError):
-        return None
-
-
 def load_rruff_h5_library(path):
     """Reads a consolidated RRUFF library .h5 (built by build_rruff_ir_library.py)."""
-    damaged_entries = 0
-    if not H5_AVAILABLE:
-        raise ImportError("Reading .h5 libraries requires 'h5py' (pip install h5py).")
-    entries = []
-    with h5py.File(path, 'r') as f:
-        if 'spectra' not in f:
-            raise ValueError("Not a RRUFF library file ('spectra' group missing).")
-        sp = f['spectra']
-        for gname in sp:
-            g = sp[gname]
-            try:
-                a = g.attrs
-                peaks = np.asarray(g['peaks'][:], dtype=float) if 'peaks' in g else (
-                    np.asarray(a['peaks'], dtype=float) if 'peaks' in a else np.array([]))
-                inten = np.asarray(g['intensities'][:], dtype=float) if 'intensities' in g else np.array([])
-            except (OSError, ValueError, KeyError):
-                damaged_entries += 1
-                continue
-            entries.append({
-                'group': gname,
-                'name': _decode(a.get('name', gname)),
-                'id': _decode(a.get('rruff_id', '')),
-                'url': _decode(a.get('url', '')),
-                'quality': _decode(a.get('quality', '')),
-                'peaks': peaks,
-                'intensities': inten,
-            })
-    if not entries:
-        raise ValueError("Library contains no spectra.")
-    return {'path': path, 'entries': entries, 'damaged': damaged_entries}
-
-
-def rruff_url(name, rid, stored=None):
-    """Link to the RRUFF page for a sample (stored URL, or by ID / mineral name)."""
-    if stored:
-        return stored
-    if rid and re.match(r'^R\d+', str(rid)):
-        return f"https://rruff.info/{rid}"
-    if name:
-        return "https://rruff.info/" + str(name).strip().lower()
-    return None
+    return load_rruff_library(path, include_quality=True)
 
 
 # ==========================================
@@ -785,68 +209,16 @@ def rruff_url(name, rid, stored=None):
 # ==========================================
 
 def load_speclib_h5(path):
-    """Reads a baked reference library .h5 (build_openspecy_library.py, or the
-    ROD/COD builders -- they all share one schema).
-
-    /spectra/<id> with x,y datasets and precomputed peaks, so matching is
-    instant. The `source` attribute drives labels and links. Peaks come from
-    the dataset when present, else the attribute. x/y stay on disk and are read
-    lazily when a reference is actually overlaid.
-    """
-    damaged_entries = 0
-    if not H5_AVAILABLE:
-        raise ImportError("Reading .h5 libraries requires 'h5py' (pip install h5py).")
-    entries = []
-    with h5py.File(path, 'r') as f:
-        if 'spectra' not in f:
-            if flat_is_flat(f):
-                _fs = _decode(f.attrs.get('source', '')) or 'Library'
-                entries = flat_entries(f, _fs, _decode, None)
-                if not entries:
-                    raise ValueError("Flat library contains no patterns.")
-                return {'path': path, 'source': _fs, 'entries': entries, 'damaged': 0}
-            raise ValueError("Not a reference library file ('spectra' group missing).")
-        file_source = _decode(f.attrs.get('source', '')) or 'Library'
-        technique = _decode(f.attrs.get('technique', ''))
-        sp = f['spectra']
-        for gname in sp:
-            g = sp[gname]
-            a = g.attrs
-            try:
-                if 'peaks' in g:
-                    peaks = np.asarray(g['peaks'][:], dtype=float)
-                elif 'peaks' in a:
-                    peaks = np.asarray(a['peaks'], dtype=float)
-                else:
-                    peaks = np.array([])
-                if 'intensities' in g:
-                    inten = np.asarray(g['intensities'][:], dtype=float)
-                elif 'intensities' in a:
-                    inten = np.asarray(a['intensities'], dtype=float)
-                else:
-                    inten = np.array([])
-            except (OSError, ValueError, KeyError):
-                damaged_entries += 1
-                continue
-            source = _decode(a.get('source', '')) or file_source
-            sid = (_decode(a.get('rruff_id', '')) or _decode(a.get('rod_id', ''))
-                   or gname)
-            entries.append({
-                'group': gname,
-                'name': _decode(a.get('name', gname)),
-                'id': sid,
-                'source': source,
-                'formula': _decode(a.get('formula', '')),
-                'collection': _decode(a.get('collection', '')),
-                'spectrum_type': _decode(a.get('spectrum_type', '')),
-                'url': _decode(a.get('url', '')),
-                'peaks': peaks,
-                'intensities': inten,
-            })
-    if not entries:
-        raise ValueError("Library contains no spectra.")
-    return {'path': path, 'source': file_source, 'technique': technique,
-            'entries': entries, 'damaged': damaged_entries}
+    """Reads a baked reference library .h5 (build_openspecy_library.py, ROD/COD, or flat)."""
+    return load_generic_library(
+        path,
+        default_source='Library',
+        id_attrs=('rruff_id', 'rod_id', 'id'),
+        extra_fields=(
+            ('collection', 'collection'),
+            ('spectrum_type', 'spectrum_type'),
+        ),
+    )
 
 
 # ==========================================
@@ -988,10 +360,7 @@ def nist_fetch_ir(sid, index=0, timeout=45, use_cache=True):
         if "##" not in text:
             raise ValueError(f"NIST returned no JCAMP data for {sid} index {index}")
         try:
-            tmp = path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as fh:
-                fh.write(text)
-            os.replace(tmp, path)
+            atomic_write_text(path, text)
         except Exception:
             pass
     x, y, header = parse_jcamp_dx(text)
@@ -1008,7 +377,22 @@ def nist_fetch_ir(sid, index=0, timeout=45, use_cache=True):
 # GUI & EMBEDDED PLOTTING INTERFACE
 # ==========================================
 
-class FTIRPlotterGUI:
+class FTIRPlotterGUI(BaseSpectroscopyPlotterGUI):
+    PEAKID_UNIT = PEAKID_UNIT
+    PEAKID_AXIS = PEAKID_AXIS
+    PEAKID_WORD = PEAKID_WORD
+    PEAKID_FMT = PEAKID_FMT
+    PEAKID_DEF_TOL = PEAKID_DEF_TOL
+    PEAKID_SNAP_MIN = PEAKID_SNAP_MIN
+    PEAKID_NAME_CAP = PEAKID_NAME_CAP
+    PEAKID_TOP_SHOW = PEAKID_TOP_SHOW
+    PEAKID_MAX_POSITIONS = PEAKID_MAX_POSITIONS
+    PEAKID_DETECT_DIST = 3
+    DB_TOL_UNIT = "cm⁻¹"
+    DB_COUNT_NOUN = "spectra"
+    DB_SKIP_KINDS = ("online",)
+    DEFAULT_OFFSET_STEP = 0.1
+
     def __init__(self, root):
         self.root = root
         self.root.title("FTIR Spectra Analysis Toolkit")
@@ -1436,31 +820,6 @@ class FTIRPlotterGUI:
                 del self.active_datasets[k]
         self.replot_and_refresh_canvas()
 
-    def toggle_normalization_mode(self):
-        if not self.active_datasets:
-            messagebox.showwarning("Execution Halted", "Load spectra before normalization.")
-            return
-        self.normalization_mode_active = not self.normalization_mode_active
-        if self.normalization_mode_active:
-            if self.fitting_mode_active: self.toggle_fitting_mode()
-            self.btn_normalize_toggle.config(text="⚖️ Mode: SELECT PEAK")
-            self.status_var.set("Left-click near a band to scale all active spectra.")
-        else:
-            self.btn_normalize_toggle.config(text="⚖️ Normalize to Peak")
-
-    def toggle_fitting_mode(self):
-        if not self.active_datasets:
-            messagebox.showwarning("Execution Halted", "Load spectra before fitting.")
-            return
-        self.fitting_mode_active = not self.fitting_mode_active
-        if self.fitting_mode_active:
-            if self.normalization_mode_active: self.toggle_normalization_mode()
-            self.btn_fit_toggle.config(text="🎯 Peak Selection: ACTIVE")
-            self.btn_run_fit.config(state="normal")
-        else:
-            self.btn_fit_toggle.config(text="🎯 Peak Selection: OFF")
-            self.btn_run_fit.config(state="disabled")
-
     def on_mouse_move(self, event):
         if event.inaxes == self.ax and self.active_datasets:
             x = event.xdata
@@ -1531,103 +890,6 @@ class FTIRPlotterGUI:
                 self.guess_lines_artists.append(guess_line)
                 self.canvas.draw_idle()
 
-    def subtract_background_profile(self):
-        if not self.active_datasets:
-            messagebox.showwarning("No Data", "No active spectra to baseline-correct.")
-            return
-        data_keys = [k for k in self.active_datasets.keys()
-                     if not k.startswith("__fit_") and not k.startswith("__ref_")]
-        if not data_keys: return
-        self.save_to_history()
-        self.clear_fitted_artists()
-        for file_path in data_keys:
-            data = self.active_datasets[file_path]
-            intensities = data['intensities']
-            if len(intensities) < 3: continue
-            bg = snip_background(intensities, iterations=40)
-            data['intensities'] = intensities - bg
-        self.replot_and_refresh_canvas()
-
-    def open_blank_subtraction_dialog(self):
-        raw_keys = [k for k in self.active_datasets.keys() if not k.startswith("__fit_") and not k.startswith("__ref_")]
-        if len(raw_keys) < 2:
-            messagebox.showwarning("Insufficient Data", "You need at least two spectra loaded to subtract.")
-            return
-        pop = tk.Toplevel(self.root)
-        pop.title("Reference Spectrum Subtraction")
-        pop.geometry("460x320")
-        pop.transient(self.root)
-        pop.grab_set()
-        ttk.Label(pop, text="Select Reference / Substrate Spectrum:", font=("Helvetica", 9, "bold")).pack(anchor="w", padx=12, pady=(12, 2))
-        combo_blank = ttk.Combobox(pop, state="readonly", width=55)
-        combo_blank['values'] = [self.active_datasets[k]['label'] for k in raw_keys]
-        combo_blank.current(0)
-        combo_blank.pack(fill="x", padx=12, pady=(0, 12))
-        ttk.Label(pop, text="Select Target Spectrum(s) to subtract from:", font=("Helvetica", 9, "bold")).pack(anchor="w", padx=12, pady=(4, 2))
-        frame_list = ttk.Frame(pop)
-        frame_list.pack(fill="both", expand=True, padx=12, pady=(0, 10))
-        scroll = ttk.Scrollbar(frame_list)
-        scroll.pack(side="right", fill="y")
-        listbox_targets = tk.Listbox(frame_list, selectmode="multiple", yscrollcommand=scroll.set, exportselection=False)
-        for k in raw_keys:
-            listbox_targets.insert(tk.END, self.active_datasets[k]['label'])
-        listbox_targets.pack(fill="both", expand=True, side="left")
-        scroll.config(command=listbox_targets.yview)
-        for idx in range(1, len(raw_keys)):
-            listbox_targets.select_set(idx)
-
-        def run_reference_subtraction():
-            blank_idx = combo_blank.current()
-            selected_targets = listbox_targets.curselection()
-            if not selected_targets:
-                messagebox.showwarning("Void Bounds", "Please pick at least one target spectrum.")
-                return
-            blank_key = raw_keys[blank_idx]
-            blank_angles = self.active_datasets[blank_key]['angles']
-            blank_intensities = self.active_datasets[blank_key]['intensities']
-            self.save_to_history()
-            self.clear_fitted_artists()
-            for idx in selected_targets:
-                target_key = raw_keys[idx]
-                if target_key == blank_key:
-                    continue
-                target_angles = self.active_datasets[target_key]['angles']
-                target_intensities = self.active_datasets[target_key]['intensities']
-                blank_profile_interp = np.interp(target_angles, blank_angles, blank_intensities)
-                self.active_datasets[target_key]['intensities'] = target_intensities - blank_profile_interp
-            pop.destroy()
-            self.replot_and_refresh_canvas()
-            self.status_var.set(f"Subtracted reference spectrum: '{self.active_datasets[blank_key]['label']}'.")
-        ttk.Button(pop, text="Subtract Reference", command=run_reference_subtraction).pack(pady=8)
-
-    def smooth_active_profiles(self):
-        if not self.active_datasets:
-            messagebox.showwarning("No Data", "No active spectra to smooth.")
-            return
-        try:
-            window = int(self.ent_smooth_win.get().strip())
-            if window < 3: raise ValueError
-            if window % 2 == 0: window += 1
-        except ValueError:
-            window = 11
-            self.ent_smooth_win.delete(0, tk.END)
-            self.ent_smooth_win.insert(0, "11")
-        data_keys = [k for k in self.active_datasets.keys()
-                     if not k.startswith("__fit_") and not k.startswith("__ref_")
-                     and len(self.active_datasets[k]['intensities']) > window]
-        if not data_keys:
-            return
-        self.save_to_history()
-        self.clear_fitted_artists()
-        smoothed_count = 0
-        for key in data_keys:
-            y = self.active_datasets[key]['intensities']
-            self.active_datasets[key]['intensities'] = savgol_filter(y, window, polyorder=2)
-            smoothed_count += 1
-        if smoothed_count > 0:
-            self.replot_and_refresh_canvas()
-            self.status_var.set(f"Smoothed {smoothed_count} spectra (Savgol window={window}).")
-
     def apply_shift(self):
         """Linearly shifts the FTIR-shift axis to calibrate a zero-offset."""
         if not self.active_datasets:
@@ -1645,6 +907,7 @@ class FTIRPlotterGUI:
         data_keys = [k for k in self.active_datasets.keys() if not k.startswith("__fit_") and not k.startswith("__ref_")]
         for key in data_keys:
             self.active_datasets[key]['angles'] = self.active_datasets[key]['angles'] + shift_val
+        self._peakid_peak_cache.clear()
         self.replot_and_refresh_canvas()
         self.status_var.set(f"Applied a rigid FTIR-shift calibration of {shift_val} cm⁻¹.")
 
@@ -1782,22 +1045,6 @@ class FTIRPlotterGUI:
             self.status_var.set(f"Active spectra loaded: {len(raw_keys)}")
         if error_logs: messagebox.showwarning("Import Errors", "\n".join(error_logs))
 
-    def crop_to_current_view(self):
-        if not self.active_datasets: return
-        xmin, xmax = sorted(self.ax.get_xlim())  # axis is reversed for FTIR
-        self.save_to_history()
-        self.clear_fitted_artists()
-        for f_path, data in list(self.active_datasets.items()):
-            if f_path.startswith("__fit_"):
-                del self.active_datasets[f_path]
-                continue
-            ang, intset = data['angles'], data['intensities']
-            mask = (ang >= xmin) & (ang <= xmax)
-            if np.any(mask):
-                data['angles'] = ang[mask]
-                data['intensities'] = intset[mask]
-        self.replot_and_refresh_canvas()
-
     def export_active_data_to_csv(self):
         if not self.active_datasets: return
         out_dir = filedialog.askdirectory(title="Select Output Folder")
@@ -1820,129 +1067,7 @@ class FTIRPlotterGUI:
                 print(f"Exception saving file: {e}")
         messagebox.showinfo("Export Complete", f"Successfully saved {success_count} spectra.")
 
-    def remove_fitted_only_artists(self):
-        for line in self.fitted_curves_artists:
-            try: line.remove()
-            except Exception: pass
-        self.fitted_curves_artists.clear()
-        for row in self.result_table.get_children(): self.result_table.delete(row)
-
-    def clear_fitted_artists(self):
-        self.remove_fitted_only_artists()
-        for line in self.guess_lines_artists:
-            try: line.remove()
-            except Exception: pass
-        self.guess_lines_artists.clear()
-        self.peak_guesses.clear()
-
-    # ---------- Interactive wheel-adjust (offset / scale) ----------
-    def refresh_adjust_targets(self):
-        if not hasattr(self, 'combo_adjust_target'):
-            return
-        keys = [k for k in self.active_datasets.keys()
-                if not k.startswith("__fit_")]
-        self._adjust_key_by_label = {self.active_datasets[k]['label']: k for k in keys}
-        labels = [self.active_datasets[k]['label'] for k in keys]
-        current = self.combo_adjust_target.get()
-        self.combo_adjust_target['values'] = labels
-        if current in labels:
-            self.combo_adjust_target.set(current)
-        elif labels:
-            self.combo_adjust_target.set(labels[0])
-        else:
-            self.combo_adjust_target.set('')
-
-    def set_adjust_mode(self, mode):
-        if not self.active_datasets:
-            messagebox.showwarning("No Data", "Load spectra first.")
-            return
-        if self.adjust_mode == mode:
-            self.adjust_mode = None
-        else:
-            self.adjust_mode = mode
-            if self.fitting_mode_active:
-                self.toggle_fitting_mode()
-            if self.normalization_mode_active:
-                self.toggle_normalization_mode()
-        self.adjust_armed = False
-        self.btn_adjust_offset.config(text=("➕ Offset ✓" if self.adjust_mode == 'offset' else "➕ Offset"))
-        self.btn_adjust_scale.config(text=("✖ Scale ✓" if self.adjust_mode == 'scale' else "✖ Scale"))
-        if self.adjust_mode:
-            self.status_var.set(f"Wheel-adjust '{self.adjust_mode}' armed — scroll over the plot.")
-        else:
-            self.status_var.set("Wheel-adjust off.")
-
-    def on_scroll(self, event):
-        # Two-finger trackpad scroll (where the backend forwards it) or a mouse wheel.
-        if self.adjust_mode is None or event.inaxes != self.ax:
-            return
-        step_val = getattr(event, 'step', 0) or 0
-        if step_val == 0:
-            step_val = 1 if getattr(event, 'button', None) == 'up' else -1
-        self._apply_adjust(1.0 if step_val > 0 else -1.0)
-
-    def adjust_step_button(self, direction):
-        """Discrete +/- step from the on-screen buttons (no wheel needed)."""
-        if not self.active_datasets:
-            messagebox.showwarning("No Data", "Load spectra first.")
-            return
-        if self.adjust_mode is None:
-            # Default to Offset so the buttons work without arming a mode first.
-            self.set_adjust_mode('offset')
-        self._apply_adjust(float(direction))
-
-    def _apply_adjust(self, direction):
-        """Applies one offset/scale step to the selected target spectrum."""
-        label = self.combo_adjust_target.get()
-        key = self._adjust_key_by_label.get(label)
-        if key is None or key not in self.active_datasets:
-            return
-        if not self.adjust_armed:
-            self.save_to_history()
-            self.adjust_armed = True
-
-        y = self.active_datasets[key]['intensities']
-        if self.adjust_mode == 'offset':
-            try:
-                step = float(self.ent_offset_step.get().strip())
-            except ValueError:
-                step = 0.1
-            y = y + step * direction
-        else:  # scale (multiply)
-            try:
-                pct = float(self.ent_scale_step.get().strip())
-            except ValueError:
-                pct = 5.0
-            factor = (1.0 + pct / 100.0) ** direction
-            y = y * factor
-        self.active_datasets[key]['intensities'] = y
-
-        line = self.line_map.get(key)
-        if line is not None:
-            line.set_ydata(y)
-            self.canvas.draw_idle()
-        else:
-            self.replot_and_refresh_canvas()
-
     # ---------- RRUFF reference database ----------
-    def _refresh_rruff_status(self):
-        """Superseded by db_update_status; also picks up new RRUFF sources."""
-        self.db_refresh()
-
-    def rruff_open_library(self):
-        path = filedialog.askopenfilename(
-            title="Open a consolidated RRUFF .h5 library",
-            filetypes=[("RRUFF library", ("*.h5", "*.hdf5")), ("All Files", "*.*")])
-        if not path:
-            return
-        try:
-            self.rruff_lib = load_rruff_h5_library(path)
-        except Exception as e:
-            messagebox.showerror("Library Error", f"Could not open library:\n{e}")
-            return
-        n = len(self.rruff_lib['entries'])
-        self.rruff_status_var.set(f"RRUFF library: {n} spectra (precomputed peaks). Search or Match.")
-
     def _read_reference_xy(self, hit):
         """Returns (x, y, label) for a search/match hit, from the .h5 library
         (lazy read of the group) or a two-column file, as appropriate."""
@@ -1972,386 +1097,37 @@ class FTIRPlotterGUI:
                                      'rruff_name': rruff_name, 'rruff_id': rruff_id,
                                      'rruff_url': rruff_url_}
 
-    def rruff_run_search(self):
-        query = self.ent_rruff_query.get().strip()
-        self.rruff_results_list.delete(0, tk.END)
-        self.rruff_search_hits = []
-        if self.rruff_lib:
-            q = query.lower()
-            hits = [{'name': e['name'], 'id': e['id'], 'group': e['group'], 'url': e.get('url')}
-                    for e in self.rruff_lib['entries']
-                    if not q or q in f"{e['name']} {e['id']}".lower()]
-        if not hits:
-            self.rruff_status_var.set("RRUFF: no matches.")
-            return
-        self.rruff_search_hits = hits[:500]
-        for h in self.rruff_search_hits:
-            self.rruff_results_list.insert(tk.END, f"{h['name']} {('· ' + h['id']) if h['id'] else ''}")
-        self.rruff_status_var.set(f"RRUFF: {len(hits)} match(es)" + (" (showing first 500)." if len(hits) > 500 else "."))
+    # ---------- Unified reference-database panel hooks ----------
+    def _db_libs(self):
+        return self.spec_libs
 
-    def _rruff_open_selected_page(self, event=None):
-        sel = self.rruff_results_list.curselection()
-        for idx in sel:
-            if idx < len(self.rruff_search_hits):
-                h = self.rruff_search_hits[idx]
-                url = rruff_url(h['name'], h.get('id'), h.get('url'))
-                if url:
-                    webbrowser.open_new_tab(url)
+    def _db_remove_lib(self, idx):
+        self._lib_remove(idx)
 
-    def rruff_overlay_selected(self):
-        sel = self.rruff_results_list.curselection()
-        if not sel or not self.rruff_search_hits:
-            messagebox.showinfo("Nothing Selected", "Search, then select a RRUFF entry to overlay.")
-            return
-        self.save_to_history()
-        added = 0
-        for idx in sel:
-            if idx >= len(self.rruff_search_hits):
-                continue
-            hit = self.rruff_search_hits[idx]
-            try:
-                x, y, label = self._read_reference_xy(hit)
-                if len(x) == 0:
-                    continue
-            except Exception:
-                continue
-            key = f"__ref_{hit['name']}_{hit['id']}_{idx}"
-            self._add_reference(x, y, label, key, rruff_name=hit['name'], rruff_id=hit['id'], rruff_url_=hit.get('url'))
-            added += 1
-        if added:
-            self.replot_and_refresh_canvas()
-            self.rruff_status_var.set(f"RRUFF: overlaid {added} reference spectrum(s).")
+    def _db_save_libs(self):
+        self._lib_save_config()
 
-    def rruff_match_by_peaks(self):
-        """Rank RRUFF references by how well their peaks match the marked peaks."""
-        if not self.peak_guesses:
-            messagebox.showinfo(
-                "Mark Peaks First",
-                "Turn on '🎯 Peak Selection', then right-click on the plot to mark the "
-                "peaks you want to match. Then run 'Match by Selected Peaks'.")
-            return
-        try:
-            tolerance = float(self.ent_match_tol.get().strip())
-        except ValueError:
-            tolerance = 12.0
-        exp_peaks = list(self.peak_guesses)
+    def _db_handle_online_only_match(self, sources, exp_peaks, tolerance):
+        if any(s['kind'] == 'online' for s in sources):
+            self.nist_match_by_peaks()
+            return True
+        return False
 
-        # Fast path: consolidated .h5 library has precomputed peaks -> instant.
-        if self.rruff_lib:
-            q = self.ent_rruff_query.get().strip().lower()
-            scored = []
-            for e in self.rruff_lib['entries']:
-                if q and q not in f"{e['name']} {e['id']}".lower():
-                    continue
-                score, avg, matched = peak_match_score(e['peaks'], exp_peaks, tolerance)
-                if matched > 0:
-                    scored.append({'score': score, 'avg': avg, 'matched': matched,
-                                   'name': e['name'], 'id': e['id'], 'group': e['group'], 'url': e.get('url')})
-            scored.sort(key=lambda t: (-t['score'], t['avg']))
-            self._show_rruff_match_results(scored[:100], len(exp_peaks), tolerance)
-            return
-
-        # The raw-.txt folder path is gone: RRUFF arrives as an .h5 like
-        # every other source, so there is nothing left to scan here.
-        messagebox.showinfo(
-            "No RRUFF Library",
-            "Add a RRUFF .h5 library first (Manage sources -> Add .h5 librar(ies)).")
-
-
-    def _show_rruff_match_results(self, scored, n_exp, tolerance):
-        if not scored:
-            self.rruff_status_var.set("RRUFF: no references matched the marked peaks.")
-            messagebox.showinfo("No Matches",
-                                "No RRUFF reference had bands near your marked peaks.\n"
-                                "Try a larger match tolerance or different peaks.")
-            return
-        self.rruff_status_var.set(f"RRUFF: {len(scored)} candidate(s) ranked (tol ±{tolerance:g}).")
-
-        pop = tk.Toplevel(self.root)
-        pop.title("RRUFF Search & Match — Candidate Ranking")
-        pop.geometry("640x340")
-        pop.transient(self.root)
-        pop.grab_set()
-        ttk.Label(pop, text=f"Ranked by alignment of RRUFF bands with your {n_exp} marked peak(s) "
-                            f"(±{tolerance:g} cm⁻¹). Double-click a row to open its RRUFF page.",
-                  font=("Helvetica", 9, "bold")).pack(pady=6, padx=8, anchor="w")
-
-        frame = ttk.Frame(pop)
-        frame.pack(fill="both", expand=True, padx=8, pady=4)
-        scroll = ttk.Scrollbar(frame)
-        scroll.pack(side="right", fill="y")
-        tree = ttk.Treeview(frame, columns=("Score", "Mineral", "ID", "Matched"),
-                            show="headings", yscrollcommand=scroll.set, height=10, selectmode="extended")
-        tree.heading("Score", text="Match Score")
-        tree.heading("Mineral", text="Mineral")
-        tree.heading("ID", text="RRUFF ID")
-        tree.heading("Matched", text="Peaks Matched")
-        tree.column("Score", width=110, anchor="center")
-        tree.column("Mineral", width=230, anchor="w")
-        tree.column("ID", width=110, anchor="center")
-        tree.column("Matched", width=120, anchor="center")
-        tree.pack(fill="both", expand=True)
-        scroll.config(command=tree.yview)
-
-        row_map = {}
-        for rec in scored:
-            iid = tree.insert("", "end", values=(f"{rec['score']:.0f}%", rec['name'],
-                                                  rec['id'], f"{rec['matched']}/{n_exp}"))
-            row_map[iid] = rec
-
-        def open_pages(event=None):
-            sel = tree.selection()
-            opened = 0
-            for iid in sel:
-                rec = row_map.get(iid)
-                if not rec:
-                    continue
-                url = rruff_url(rec['name'], rec.get('id'), rec.get('url'))
-                if url:
-                    webbrowser.open_new_tab(url)
-                    opened += 1
-            if opened == 0:
-                messagebox.showinfo("Nothing Selected", "Select a row, then open its RRUFF page.")
-        tree.bind("<Double-1>", open_pages)
-
-        def overlay_chosen():
-            sel = tree.selection()
-            if not sel:
-                return
-            pop.destroy()
-            self.save_to_history()
-            added = 0
-            for iid in sel:
-                hit = row_map[iid]
-                try:
-                    x, y, label = self._read_reference_xy(hit)
-                    if len(x) == 0:
-                        continue
-                except Exception:
-                    continue
-                key = f"__ref_{hit['name']}_{hit['id']}_match"
-                self._add_reference(x, y, label, key, rruff_name=hit['name'], rruff_id=hit['id'], rruff_url_=hit.get('url'))
-                added += 1
-            if added:
-                self.replot_and_refresh_canvas()
-                self.rruff_status_var.set(f"RRUFF: overlaid {added} matched reference(s).")
-
-        btn_row = ttk.Frame(pop)
-        btn_row.pack(pady=8)
-        ttk.Button(btn_row, text="🔗 Open RRUFF Page(s)", command=open_pages).pack(side="left", padx=4)
-        ttk.Button(btn_row, text="➕ Overlay Selected Match(es)", command=overlay_chosen).pack(side="left", padx=4)
-
-    # ---------- Unified reference-database panel ----------
-    # Dispatches over the per-source machinery below. A "source" is the RRUFF
-    # library / folder / cached set, or one baked .h5 library.
-
-    def db_toggle_manage(self):
-        if self._db_manage_open:
-            self.db_manage_frame.pack_forget()
-            self.btn_db_manage.config(text="▾")
+    def _db_overlay_match_hit(self, hit, added):
+        if hit['kind'] == 'lib':
+            x, y = self._lib_read_xy(hit)
+            label, url = self._lib_label(hit), hit.get('url')
         else:
-            self.db_manage_frame.pack(fill="x", pady=(4, 0))
-            self.btn_db_manage.config(text="▴")
-        self._db_manage_open = not self._db_manage_open
-
-    # ==== Peak identification on hover ==================================
-    # Hovering a band reports which references are still consistent with
-    # every peak already marked, and how the candidate count shrinks when this
-    # one is added. Identification comes from a pattern, never from a single
-    # line, and this shows that rather than asserting it.
-
-    def peakid_tol(self):
-        try:
-            return float(self.ent_db_match_tol.get().strip())
-        except (ValueError, AttributeError):
-            return PEAKID_DEF_TOL
-
-    def peakid_source_sig(self):
-        return '|'.join('%s:%s' % (s['key'], s['count']) for s in self.db_enabled_sources())
-
-    def peakid_ensure_index(self):
-        sig = self.peakid_source_sig()
-        if self._peakid_index is not None and sig == self._peakid_sig:
-            return self._peakid_index
-        srcs = self.db_enabled_sources()
-        # Not `e.get('peaks') or []`: h5py returns numpy arrays and their truth
-        # value is ambiguous, which would raise instead of counting.
-        positions = sum(0 if e.get('peaks') is None else len(e['peaks'])
-                        for s in srcs if s.get('entries') for e in s['entries'])
-        if positions > PEAKID_MAX_POSITIONS:
-            self._peakid_index = None
-            self._peakid_sig = sig
-            self.peakid_note.set("Too many reference bands to index "
-                                 "(%.0fM). Disable a library." % (positions / 1e6))
-            return None
-        self._peakid_index = peak_index_build(srcs) if srcs else None
-        self._peakid_sig = sig
-        self._peakid_base = None
-        self._peakid_base_sig = ''
-        # Toggling a source rebuilds the index, so the note has to follow or it
-        # keeps advertising a reference count that is no longer loaded.
-        if bool(self.peakid_var.get()):
-            self.peakid_report()
-        return self._peakid_index
-
-    def peakid_report(self):
-        if self._peakid_index is None:
-            self.peakid_note.set("Nothing indexable in the enabled sources.")
-            return
-        self.peakid_note.set("Indexed {:,} bands from {:,} references. "
-                             "Hover a band on the plot.".format(
-                                 self._peakid_index['n_peaks'],
-                                 len(self._peakid_index['entries'])))
-
-    def peakid_ensure_base(self, tol):
-        # The signature includes the marked peaks, so marking one invalidates
-        # the cache on its own and no hook is needed in the marking path.
-        sig = '%s@%s#%s' % (list(self.peak_guesses), tol, self._peakid_sig)
-        if self._peakid_base is not None and sig == self._peakid_base_sig:
-            return self._peakid_base
-        self._peakid_base = peak_index_narrow(self._peakid_index,
-                                              list(self.peak_guesses), tol)
-        self._peakid_base_sig = sig
-        return self._peakid_base
-
-    def peakid_toggle(self):
-        if not bool(self.peakid_var.get()):
-            self.peakid_hide()
-            self.peakid_note.set("")
-            return
-        srcs = [s for s in self.db_enabled_sources() if s.get('entries')]
-        if not srcs:
-            self.peakid_note.set("Load or enable an .h5 library first.")
-            self.peakid_var.set(False)
-            return
-        self.peakid_ensure_index()
-        self.peakid_report()
-
-    def peakid_spectrum_peaks(self, key):
-        """Detected features of one displayed spectrum, cached until it changes."""
-        d = self.active_datasets.get(key)
-        if not d:
-            return []
-        x = np.asarray(d['angles'], dtype=float)
-        y = np.asarray(d['intensities'], dtype=float)
-        if x.size < 5:
-            return []
-        stamp = (int(x.size), float(x[0]), float(x[-1]), float(y[0]), float(y[-1]))
-        hit = self._peakid_peak_cache.get(key)
-        if hit is not None and hit[0] == stamp:
-            return hit[1]
-        pk = list(detect_reference_peaks(x, y, 80, 0.02))
-        self._peakid_peak_cache[key] = (stamp, pk)
-        return pk
-
-    def peakid_snap(self, x, tol):
-        """Snap to a real feature of the user's own spectrum.
-
-        Sweeping across flat baseline should report nothing rather than invent
-        candidates for a position where there is no peak.
-        """
-        best, best_d = None, float('inf')
-        for key in list(self.active_datasets.keys()):
-            if key.startswith('__fit_') or key.startswith('__ref_'):
-                continue
-            for p in self.peakid_spectrum_peaks(key):
-                d = abs(float(p) - x)
-                if d < best_d:
-                    best_d, best = d, float(p)
-        return best if (best is not None and best_d <= tol) else None
-
-    def peakid_hide(self):
-        self._peakid_last = None
-        if self._peakid_annot is not None and self._peakid_annot.get_visible():
-            self._peakid_annot.set_visible(False)
-            self.canvas.draw_idle()
-
-    def peakid_text(self, s, tol):
-        pct = s['common_frac'] * 100.0
-        rarity = ('very common' if pct >= 20 else 'common' if pct >= 5
-                  else 'fairly distinctive' if pct >= 1 else 'distinctive')
-        pct_s = '<0.1' if pct < 0.1 else format(pct, '.1f')
-        lines = ['%s %s %s' % (PEAKID_AXIS, format(s['x'], PEAKID_FMT), PEAKID_UNIT),
-                 'in {:,} of {:,} refs ({}%) - {}'.format(
-                     s['at_all'], s['total'], pct_s, rarity)]
-        n_marked = len(self.peak_guesses)
-        if s['already']:
-            lines.append('already marked - adds nothing new')
-            # Without this the count was only inferrable from "6 + 60 more".
-            lines.append('{:,} candidate(s) still match your {} marked peak(s)'.format(
-                s['after'], n_marked))
-        elif not n_marked:
-            lines.append('{:,} references have a band here.'.format(s['after']))
-            lines.append('One band is not an identification -')
-            lines.append('right-click to mark peaks and watch this fall.')
-        elif s['after'] == 0:
-            lines.append('no reference matches all %d marked peak(s)' % n_marked)
-            lines.append('and this one (tol +/-%g %s)' % (tol, PEAKID_UNIT))
-        else:
-            cut = 100.0 * (1 - s['after'] / s['before']) if s['before'] else 0.0
-            lines.append('add this band: {:,} become {:,}{}'.format(
-                s['before'], s['after'], '  (-%.0f%%)' % cut if cut >= 1 else ''))
-        if s['top']:
-            shown = s['top'][:PEAKID_TOP_SHOW]
-            # Rows are collapsed phases, so "+N more" counts remaining ENTRIES,
-            # not remaining rows, or the arithmetic stops adding up.
-            shown_entries = sum(r.get('count', 1) for r in shown)
-            lines.append('-' * 38)
-            for r in shown:
-                nm = r['name'] if len(r['name']) <= 24 else r['name'][:23] + '~'
-                if r['formula']:
-                    nm = '%s %s' % (nm, r['formula'])
-                if r.get('count', 1) > 1:
-                    nm = '%s x%d' % (nm, r['count'])
-                lines.append('%-30s %3.0f%%' % (nm[:30], r['strength'] * 100))
-            if s['after'] > shown_entries:
-                lines.append('+{:,} more - use Match for the full ranking'.format(
-                    s['after'] - shown_entries))
-        elif s['capped']:
-            lines.append('too many to name; mark more peaks (< %d)' % s['name_cap'])
-        return '\n'.join(lines)
-
-    def peakid_hover(self, x):
-        if not bool(self.peakid_var.get()) or x is None:
-            return
-        idx = self.peakid_ensure_index()
-        if idx is None:
-            return
-        tol = self.peakid_tol()
-        snap = self.peakid_snap(x, max(tol, PEAKID_SNAP_MIN))
-        if snap is None:
-            self.peakid_hide()
-            return
-        base = self.peakid_ensure_base(tol)
-        s = peak_id_summary(idx, base, list(self.peak_guesses), snap, tol,
-                            PEAKID_NAME_CAP)
-        if s is None:
-            self.peakid_hide()
-            return
-        text = self.peakid_text(s, tol)
-        # Mouse-move fires continuously; skip the redraw when nothing changed.
-        if self._peakid_last == (snap, text):
-            return
-        self._peakid_last = (snap, text)
-        if self._peakid_annot is None:
-            self._peakid_annot = self.ax.annotate(
-                text, xy=(snap, 0.98), xycoords=('data', 'axes fraction'),
-                xytext=(11, -11), textcoords='offset points',
-                ha='left', va='top', fontsize=7.0, family='monospace', zorder=30,
-                bbox=dict(boxstyle='round,pad=0.4', fc='#ffffff', ec='#ced4da',
-                          alpha=0.95))
-        else:
-            self._peakid_annot.set_text(text)
-            self._peakid_annot.xy = (snap, 0.98)
-            self._peakid_annot.set_visible(True)
-        # Flip the card to the other side near the right edge so it stays on
-        # screen. The fraction is signed-correct on an inverted axis too.
-        lo, hi = self.ax.get_xlim()
-        frac = (snap - lo) / (hi - lo) if hi != lo else 0.5
-        flip = frac > 0.55
-        self._peakid_annot.set_ha('right' if flip else 'left')
-        self._peakid_annot.set_position((-11, -11) if flip else (11, -11))
-        self.canvas.draw_idle()
+            x, y, label = self._read_reference_xy(hit)
+            url = None
+        if len(x) == 0:
+            return False
+        self._add_reference(
+            x, y, label,
+            f"__ref_match_{hit['tag']}_{hit.get('id')}_{added}",
+            rruff_name=hit['name'], rruff_id=hit.get('id'), rruff_url_=url,
+        )
+        return True
 
     def db_source_list(self):
         """[{key, label, kind, count, entries}] for every loaded source."""
@@ -2369,80 +1145,6 @@ class FTIRPlotterGUI:
             out.append({'key': 'nist-online', 'label': 'NIST (online)', 'kind': 'online',
                         'count': 0, 'entries': None})
         return out
-
-    def db_enabled_sources(self):
-        return [s for s in self.db_source_list() if s['key'] not in self.db_disabled]
-
-    def db_refresh(self):
-        for child in self.db_sources_frame.winfo_children():
-            child.destroy()
-        sources = self.db_source_list()
-        if not sources:
-            ttk.Label(self.db_sources_frame, text="No sources loaded — see Manage sources.",
-                      font=("Helvetica", 8, "italic"), foreground="#888888").pack(anchor="w")
-        for s in sources:
-            row = ttk.Frame(self.db_sources_frame)
-            row.pack(fill="x", pady=1)
-            var = tk.BooleanVar(value=s['key'] not in self.db_disabled)
-            label = s['label'] + (f" · {s['count']:,}" if s['count'] else "")
-            # The remove button is packed BEFORE the checkbutton. Tk hands space
-            # out in pack order, so a long library name claimed the whole row and
-            # squeezed the right-packed button down to a sliver. Reserving its
-            # width first leaves the label with the remainder.
-            #
-            # "✕" rather than "❌": the emoji has no glyph in Tk's default font on
-            # most Linux systems, where it renders as a box or a pair of bars.
-            if s['kind'] == 'lib':
-                ttk.Button(row, text="✕", width=3,
-                           command=lambda i=s['lib_index']: (self._lib_remove(i),
-                                                             self.db_refresh())
-                           ).pack(side="right", padx=(4, 0))
-            # Truncated so the row cannot demand more width than the sidebar has;
-            # the full name stays available in the status line.
-            shown = label if len(label) <= 34 else label[:33] + "…"
-            ttk.Checkbutton(row, text=shown, variable=var,
-                            command=lambda k=s['key'], v=var, s=s: self._db_toggle_source(k, v, s)
-                            ).pack(side="left", anchor="w", fill="x", expand=True)
-            row._db_var = var          # keep a reference so Tk does not GC it
-        self.db_update_status()
-
-    def _db_toggle_source(self, key, var, source):
-        if var.get():
-            self.db_disabled.discard(key)
-        else:
-            self.db_disabled.add(key)
-        if source['kind'] == 'lib':
-            self.spec_libs[source['lib_index']]['active'] = var.get()
-            self._lib_save_config()
-        self.db_update_status()
-
-    def db_update_status(self, msg=None):
-        if msg:
-            self.db_status_var.set(msg)
-            return
-        all_s = self.db_source_list()
-        if not all_s:
-            self.db_status_var.set("Add a library under Manage sources, then search.")
-            return
-        on = self.db_enabled_sources()
-        total = sum(s['count'] for s in on)
-        self.db_status_var.set(
-            f"{len(on)}/{len(all_s)} source(s) enabled · {total:,} spectra. "
-            f"Search, or mark peaks and Match.")
-
-    @staticmethod
-    def _db_haystack(kind, e):
-        if kind == 'lib':
-            return (f"{e.get('name','')} {e.get('id','')} {e.get('formula','')} "
-                    f"{e.get('mineral','')} {e.get('collection','')}").lower()
-        return f"{e.get('name','')} {e.get('id','')}".lower()
-
-    @staticmethod
-    def _db_tag(kind, e):
-        if kind == 'rruff':
-            return 'RRUFF'
-        src = (e.get('source') if isinstance(e, dict) else None) or 'LIB'
-        return 'SPECY' if src == 'OpenSpecy' else src.upper()[:6]
 
     def db_run_search(self):
         query = self.ent_db_query.get().strip()
@@ -2493,36 +1195,6 @@ class FTIRPlotterGUI:
         for h in hits:
             self.db_hits.append({'kind': 'online', 'tag': 'NIST', 'rec': h})
         self._db_render_hits()
-
-    def _db_render_hits(self):
-        self.db_results_list.delete(0, tk.END)
-        for h in self.db_hits:
-            e = h['rec']
-            extra = e.get('formula') or e.get('collection') or ''
-            bits = [f"[{h['tag']}]", e.get('name', '')]
-            if e.get('id'):
-                bits.append(str(e['id']))
-            if extra:
-                bits.append(extra)
-            self.db_results_list.insert(tk.END, "  ".join(b for b in bits if b))
-        if self.db_hits:
-            self.db_results_list.selection_set(0)
-            self.db_update_status(f"{len(self.db_hits)} match(es). Select and overlay.")
-        else:
-            q = self.ent_db_query.get().strip()
-            total = sum(s['count'] for s in self.db_enabled_sources())
-            # "No matches." read like a dead button. Name the query, the size of
-            # what was searched, and the fact that this filter also gates Match.
-            self.db_update_status(
-                f'No match for "{q}" in {total:,} entries — clear the box to see '
-                f'everything (this filter also applies to Match).'
-                if q else "The enabled sources are empty.")
-
-    def _db_selected(self):
-        sel = self.db_results_list.curselection()
-        if not sel or sel[0] >= len(self.db_hits):
-            return None
-        return self.db_hits[sel[0]]
 
     def db_overlay_selected(self):
         h = self._db_selected()
@@ -2590,289 +1262,6 @@ class FTIRPlotterGUI:
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def db_match_by_peaks(self):
-        """Rank every enabled source against the marked bands in one pass."""
-        if not self.peak_guesses:
-            messagebox.showinfo(
-                "Mark Peaks First",
-                "Turn on '🎯 Peak Selection', then right-click on the plot to mark the "
-                "peaks you want to match.")
-            return
-        sources = self.db_enabled_sources()
-        if not sources:
-            messagebox.showinfo("No Sources", "Enable or add at least one source first.")
-            return
-        try:
-            tolerance = float(self.ent_db_match_tol.get().strip())
-        except ValueError:
-            tolerance = 12.0
-        exp_peaks = list(self.peak_guesses)
-        q = self.ent_db_query.get().strip().lower()
-        exclusive = bool(self.db_exclusive_var.get())
-        try:
-            floor_frac = max(0.0, float(self.ent_db_floor.get().strip()) / 100.0)
-        except ValueError:
-            floor_frac = 0.05
-        # Exclusive mode may only judge peaks that were observable, so it needs the
-        # measured window of the loaded data.
-        xlo = xhi = None
-        if exclusive:
-            for _k, _d in self.active_datasets.items():
-                if _k.startswith("__fit_") or _k.startswith("__ref_"):
-                    continue
-                _ang = _d.get('angles')
-                if _ang is None or len(_ang) == 0:
-                    continue
-                _lo, _hi = float(np.min(_ang)), float(np.max(_ang))
-                xlo = _lo if xlo is None else min(xlo, _lo)
-                xhi = _hi if xhi is None else max(xhi, _hi)
-        no_inten = 0
-
-        offline_sources = [s for s in sources if s['kind'] != 'online']
-        if not offline_sources and any(s['kind'] == 'online' for s in sources):
-            self.nist_match_by_peaks()
-            return
-        if getattr(self, '_db_match_busy', False):
-            return
-        self._db_match_busy = True
-        sig = self.peakid_source_sig()
-        cached_idx = self._peakid_index if (self._peakid_index is not None and sig == self._peakid_sig) else None
-        total_entries = sum(src['count'] for src in sources)
-        n_offline_sources = len(offline_sources)
-        self.db_update_status("Matching marked peaks against reference libraries…")
-
-        def _worker():
-            idx = cached_idx
-            built_new = False
-            if idx is None:
-                positions = sum(0 if e.get('peaks') is None else len(e['peaks'])
-                                for s in offline_sources if s.get('entries') for e in s['entries'])
-                if positions <= PEAKID_MAX_POSITIONS:
-                    idx = peak_index_build(offline_sources)
-                    built_new = idx is not None
-
-            scored, scanned, no_inten = [], 0, 0
-            if idx is not None:
-                cand_ids = peak_match_candidates(idx, exp_peaks, tolerance)
-                if q:
-                    scanned = sum(
-                        1 for item in idx['entries']
-                        if q in self._db_haystack(item['kind'], item['rec'])
-                    )
-                else:
-                    scanned = len(idx['entries'])
-                for ei in cand_ids:
-                    item = idx['entries'][int(ei)]
-                    e, skind = item['rec'], item['kind']
-                    if q and q not in self._db_haystack(skind, e):
-                        continue
-                    peaks = e.get('peaks')
-                    if peaks is None or len(peaks) == 0:
-                        continue
-                    if exclusive:
-                        (score, avg, matched, recall, precision,
-                         extra, considered, have_int) = peak_match_exclusive(
-                            peaks, e.get('intensities'), exp_peaks, tolerance,
-                            xlo, xhi, floor_frac)
-                        if not have_int:
-                            no_inten += 1
-                    else:
-                        score, avg, matched = peak_match_score(peaks, exp_peaks, tolerance)
-                        recall = precision = extra = considered = None
-                    if matched > 0:
-                        scored.append({'score': score, 'avg': avg, 'matched': matched,
-                                       'recall': recall, 'precision': precision, 'extra': extra,
-                                       'considered': considered,
-                                       'name': e.get('name'), 'id': e.get('id'),
-                                       'tag': self._db_tag(skind, e), 'kind': skind,
-                                       'group': e.get('group'), 'lib_path': e.get('lib_path'),
-                                       'url': e.get('url'), 'cod_url': e.get('cod_url', ''),
-                                       'detail': e.get('formula') or e.get('collection') or ''})
-            else:
-                for s in offline_sources:
-                    for e in s['entries']:
-                        if q and q not in self._db_haystack(s['kind'], e):
-                            continue
-                        peaks = e.get('peaks')
-                        if peaks is None or len(peaks) == 0:
-                            continue
-                        scanned += 1
-                        if exclusive:
-                            (score, avg, matched, recall, precision,
-                             extra, considered, have_int) = peak_match_exclusive(
-                                peaks, e.get('intensities'), exp_peaks, tolerance,
-                                xlo, xhi, floor_frac)
-                            if not have_int:
-                                no_inten += 1
-                        else:
-                            score, avg, matched = peak_match_score(peaks, exp_peaks, tolerance)
-                            recall = precision = extra = considered = None
-                        if matched > 0:
-                            scored.append({'score': score, 'avg': avg, 'matched': matched,
-                                           'recall': recall, 'precision': precision, 'extra': extra,
-                                           'considered': considered,
-                                           'name': e.get('name'), 'id': e.get('id'),
-                                           'tag': self._db_tag(s['kind'], e), 'kind': s['kind'],
-                                           'group': e.get('group'), 'lib_path': e.get('lib_path'),
-                                           'url': e.get('url'), 'cod_url': e.get('cod_url', ''),
-                                           'detail': e.get('formula') or e.get('collection') or ''})
-            scored.sort(key=lambda t: (-t['score'], t['avg']))
-            self.root.after(0, lambda: _finish(scored, scanned, no_inten, idx, built_new))
-
-        def _finish(scored, scanned, no_inten, idx, built_new):
-            self._db_match_busy = False
-            if built_new and self.peakid_source_sig() == sig:
-                self._peakid_index = idx
-                self._peakid_sig = sig
-                self._peakid_base = None
-                self._peakid_base_sig = ""
-            if not scanned and q:
-                self.db_update_status(
-                    f'Nothing to match: "{q}" excludes all {total_entries:,} entries.')
-                messagebox.showinfo(
-                    "Nothing to Match",
-                    f'No reference matches the search box ("{q}"), so there was '
-                    f'nothing to rank.\n\nThe search text filters Match as well as the '
-                    f'result list. Clear the box to match against all {total_entries:,} entries.')
-                return
-            note = ""
-            if exclusive:
-                note = f" \u00b7 exclusive, floor {floor_frac * 100:g}%"
-                if xlo is not None:
-                    note += f", range {xlo:g}\u2013{xhi:g}"
-                if no_inten:
-                    note += f", {no_inten} without intensities"
-            self.db_update_status(
-                f"Matched {len(scored)}/{scanned} references across "
-                f"{n_offline_sources} source(s) "
-                f"(tol \u00b1{tolerance:g} cm⁻¹{note}).")
-            self._db_show_match_results(scored[:100], len(exp_peaks), tolerance,
-                                        exclusive=exclusive)
-
-        threading.Thread(target=_worker, daemon=True).start()
-
-    def _db_show_match_results(self, scored, n_exp, tolerance, exclusive=False):
-        if not scored:
-            messagebox.showinfo(
-                "No Matches",
-                f"None of the {n_exp} marked peak(s) fell within "
-                f"±{tolerance:g} cm⁻¹ of a reference band in the scanned "
-                f"entries.\n\nTry a larger tolerance, or check the search box is "
-                f"not filtering out the phases you expect.")
-            return
-        pop = tk.Toplevel(self.root)
-        pop.title("Reference Databases — Candidate Ranking")
-        pop.geometry("780x380")
-        pop.transient(self.root)
-        pop.grab_set()
-        if exclusive:
-            hdr = (f"Exclusive: ranked by F1 of recall and precision. A reference with "
-                   f"unexplained strong peaks inside your measured range scores lower "
-                   f"even if it contains all {n_exp} marked peak(s). "
-                   f"Unexpl. = observable reference peaks you did not mark "
-                   f"(\u00b1{tolerance:g} cm⁻¹).")
-        else:
-            hdr = None
-        ttk.Label(pop, text=hdr or f"Ranked across every enabled source by alignment with your "
-                            f"{n_exp} marked peak(s) (±{tolerance:g} cm⁻¹). "
-                            f"Double-click a row to open its database page.",
-                  font=("Helvetica", 9, "bold")).pack(pady=6, padx=8, anchor="w")
-
-        frame = ttk.Frame(pop)
-        frame.pack(fill="both", expand=True, padx=8, pady=4)
-        scroll = ttk.Scrollbar(frame)
-        scroll.pack(side="right", fill="y")
-        cols = ("Score", "Src", "Name", "ID", "Detail", "Matched")
-        if exclusive:
-            # In exclusive mode the headline number is F1, so show what drove it.
-            cols = ("Score", "Recall", "Prec", "Extra", "Src", "Name", "ID", "Detail")
-        tree = ttk.Treeview(frame, columns=cols,
-                            show="headings", yscrollcommand=scroll.set, height=11,
-                            selectmode="extended")
-        specs = (("Score", "F1", 60, "center"),
-                 ("Recall", "Recall", 60, "center"),
-                 ("Prec", "Precision", 70, "center"),
-                 ("Extra", "Unexpl.", 60, "center"),
-                 ("Src", "Source", 70, "center"),
-                 ("Name", "Name", 200, "w"),
-                 ("ID", "ID", 90, "center"),
-                 ("Detail", "Formula / Collection", 170, "w")) if exclusive else (
-                 ("Score", "Match", 70, "center"),
-                 ("Src", "Source", 70, "center"),
-                 ("Name", "Name", 210, "w"),
-                 ("ID", "ID", 95, "center"),
-                 ("Detail", "Formula / Collection", 190, "w"),
-                 ("Matched", "Peaks", 70, "center"))
-        for col, head, w, anchor in specs:
-            tree.heading(col, text=head)
-            tree.column(col, width=w, anchor=anchor)
-        tree.pack(fill="both", expand=True)
-        scroll.config(command=tree.yview)
-
-        row_map = {}
-        for rec in scored:
-            if exclusive:
-                vals = (f"{rec['score']:.0f}%",
-                        f"{(rec.get('recall') or 0):.0f}%",
-                        f"{(rec.get('precision') or 0):.0f}%",
-                        str(rec.get('extra') if rec.get('extra') is not None else ''),
-                        rec['tag'], rec['name'], rec.get('id', ''), rec.get('detail', ''))
-            else:
-                vals = (f"{rec['score']:.0f}%", rec['tag'], rec['name'],
-                        rec.get('id', ''), rec.get('detail', ''),
-                        f"{rec['matched']}/{n_exp}")
-            iid = tree.insert("", "end", values=vals)
-            row_map[iid] = rec
-
-        def open_pages(event=None):
-            opened = 0
-            for iid in tree.selection():
-                rec = row_map.get(iid)
-                if not rec:
-                    continue
-                url = rec.get('url') or (rruff_url(rec['name'], rec.get('id'), rec.get('url'))
-                                         if rec['tag'] == 'RRUFF' else None)
-                if url:
-                    webbrowser.open_new_tab(url)
-                    opened += 1
-            if opened == 0:
-                messagebox.showinfo("Nothing Selected", "Select a row, then open its page.")
-        tree.bind("<Double-1>", open_pages)
-
-        def overlay_chosen():
-            sel = tree.selection()
-            if not sel:
-                return
-            pop.destroy()
-            self.save_to_history()
-            added = 0
-            for iid in sel:
-                hit = row_map[iid]
-                try:
-                    if hit['kind'] == 'lib':
-                        x, y = self._lib_read_xy(hit)
-                        label, url = self._lib_label(hit), hit.get('url')
-                    else:
-                        x, y, label = self._read_reference_xy(hit)
-                        url = None
-                    if len(x) == 0:
-                        continue
-                except Exception:                            # noqa: BLE001
-                    continue
-                self._add_reference(x, y, label,
-                                    f"__ref_match_{hit['tag']}_{hit.get('id')}_{added}",
-                                    rruff_name=hit['name'], rruff_id=hit.get('id'), rruff_url_=url)
-                added += 1
-            if added:
-                self.replot_and_refresh_canvas()
-                self.db_update_status(f"Overlaid {added} matched reference(s).")
-
-        btn_row = ttk.Frame(pop)
-        btn_row.pack(pady=8)
-        ttk.Button(btn_row, text="🔗 Open Page(s)", command=open_pages).pack(side="left", padx=4)
-        ttk.Button(btn_row, text="➕ Overlay Selected Match(es)",
-                   command=overlay_chosen).pack(side="left", padx=4)
-
     # ---------- Reference libraries (.h5, multi-library) ----------
 
     def db_add_libraries(self):
@@ -2916,19 +1305,6 @@ class FTIRPlotterGUI:
                 "Loaded %d librar(ies).\n\nProblems:\n  %s"
                 % (added + rruff_loaded, '\n  '.join(problems)))
 
-    def lib_add(self):
-        paths = filedialog.askopenfilenames(
-            title="Add reference .h5 librar(ies) (build_openspecy_library.py)",
-            filetypes=[("Reference library", ("*.h5", "*.hdf5")), ("All Files", "*.*")])
-        added = 0
-        for path in paths:
-            if self._lib_load_path(path, active=True):
-                added += 1
-        if added:
-            self._lib_save_config()
-        self._lib_refresh_panel()
-        self._lib_update_status()
-
     def _lib_load_path(self, path, active=True):
         if any(os.path.abspath(l['path']) == os.path.abspath(path) for l in self.spec_libs):
             self.lib_status_var.set(f"Already loaded: {os.path.basename(path)}")
@@ -2959,12 +1335,6 @@ class FTIRPlotterGUI:
             self._lib_refresh_panel()
             self._lib_update_status()
 
-    def _lib_toggle(self, idx):
-        if 0 <= idx < len(self.spec_libs):
-            self.spec_libs[idx]['active'] = bool(self.spec_libs[idx]['var'].get())
-            self._lib_save_config()
-            self._lib_update_status()
-
     def _lib_refresh_panel(self):
         """The unified panel owns the source list now, so defer to it."""
         self.db_refresh()
@@ -2991,50 +1361,14 @@ class FTIRPlotterGUI:
         self._lib_refresh_panel()
         self._lib_update_status()
 
-    def _lib_active_entries(self):
-        out = []
-        for lib in self.spec_libs:
-            if lib['active']:
-                out.extend(lib['entries'])
-        return out
-
     def _lib_update_status(self):
         """Superseded by db_update_status, which counts every source."""
         self.db_update_status()
 
     @staticmethod
-    def _lib_haystack(e):
-        return (f"{e.get('name','')} {e.get('id','')} {e.get('formula','')} "
-                f"{e.get('collection','')}").lower()
-
-    @staticmethod
     def _lib_label(e):
         src = e.get('source') or 'Library'
         return f"{src}: {e.get('name','')}" + (f" ({e['id']})" if e.get('id') else "")
-
-    def lib_run_search(self):
-        self.lib_results_list.delete(0, tk.END)
-        self.lib_search_hits = []
-        pool = self._lib_active_entries()
-        if not pool:
-            messagebox.showinfo(
-                "No Library",
-                "Add a reference .h5 library first.\n\n"
-                "Build one with:\n"
-                "  python build_openspecy_library.py --only ftir --out openspecy_ftir.h5")
-            return
-        q = self.ent_lib_query.get().strip().lower()
-        hits = [e for e in pool if not q or q in self._lib_haystack(e)][:300]
-        self.lib_search_hits = hits
-        if not hits:
-            self.lib_status_var.set("Libraries: no matches.")
-            return
-        for h in hits:
-            bits = [h.get('name', ''), h.get('id', '')]
-            if h.get('collection'):
-                bits.append(h['collection'])
-            self.lib_results_list.insert(tk.END, "  ·  ".join(b for b in bits if b))
-        self.lib_status_var.set(f"Libraries: {len(hits)} match(es). Select and overlay.")
 
     def _lib_read_xy(self, hit):
         if hit.get('lib_path') and hit.get('group') is not None:
@@ -3049,180 +1383,13 @@ class FTIRPlotterGUI:
             except Exception:
                 pass
         # Flat or peaks-only library: synthesize Gaussian profile from stored bands
-        peaks = np.asarray(hit.get('peaks') if hit.get('peaks') is not None else [], dtype=float)
-        inten = np.asarray(hit.get('intensities') if hit.get('intensities') is not None else [], dtype=float)
-        if peaks.size == 0:
-            return np.array([]), np.array([])
-        if inten.size != peaks.size:
-            inten = np.ones_like(peaks)
-        xmin = max(0.0, float(np.min(peaks)) - 80.0)
-        xmax = float(np.max(peaks)) + 80.0
-        x = np.arange(xmin, xmax + 1.0, 1.0)
-        y = np.zeros_like(x)
-        sigma = 8.0
-        for c, h in zip(peaks, inten):
-            i0 = max(0, int(np.searchsorted(x, c - 6 * sigma)))
-            i1 = min(x.size, int(np.searchsorted(x, c + 6 * sigma)))
-            if i1 > i0:
-                y[i0:i1] += h * np.exp(-((x[i0:i1] - c) / sigma) ** 2)
-        if y.max() > 0:
-            y = y / y.max() * 100.0
-        return x, y
-
-    def lib_overlay_selected(self):
-        sel = self.lib_results_list.curselection()
-        if not sel or sel[0] >= len(self.lib_search_hits):
-            self.lib_status_var.set("Libraries: select a search result first.")
-            return
-        hit = self.lib_search_hits[sel[0]]
-        try:
-            x, y = self._lib_read_xy(hit)
-        except Exception as e:
-            self.lib_status_var.set(f"Libraries: could not read that reference — {e}")
-            return
-        self.save_to_history()
-        self._add_reference(x, y, self._lib_label(hit), f"__ref_lib_{hit['id']}",
-                            rruff_name=hit.get('name'), rruff_id=hit.get('id'),
-                            rruff_url_=hit.get('url') or OPENSPECY_URL)
-        self.replot_and_refresh_canvas()
-        self.lib_status_var.set(f"Overlaid {hit.get('name')} ({hit.get('id')}).")
-
-    def lib_match_by_peaks(self):
-        if not self.peak_guesses:
-            messagebox.showinfo(
-                "Mark Peaks First",
-                "Turn on '🎯 Peak Selection', then right-click on the plot to mark the "
-                "bands you want to match. Then run 'Match by Selected Peaks'.")
-            return
-        pool = self._lib_active_entries()
-        if not pool:
-            messagebox.showinfo("No Library", "Add a reference .h5 library first.")
-            return
-        try:
-            tolerance = float(self.ent_lib_match_tol.get().strip())
-        except ValueError:
-            tolerance = 12.0
-        exp_peaks = list(self.peak_guesses)
-        q = self.ent_lib_query.get().strip().lower()
-
-        scored = []
-        for e in pool:
-            if q and q not in self._lib_haystack(e):
-                continue
-            if e['peaks'].size == 0:
-                continue
-            score, avg, matched = peak_match_score(e['peaks'], exp_peaks, tolerance)
-            if matched > 0:
-                scored.append({'score': score, 'avg': avg, 'matched': matched,
-                               'name': e['name'], 'id': e['id'],
-                               'source': e.get('source', 'Library'),
-                               'detail': e.get('collection', '') or e.get('formula', ''),
-                               'group': e['group'], 'lib_path': e.get('lib_path'),
-                               'url': e.get('url') or OPENSPECY_URL})
-        scored.sort(key=lambda t: (-t['score'], t['avg']))
-        self._show_match_results(scored[:100], len(exp_peaks), tolerance,
-                                 title="Reference Libraries", status_var=self.lib_status_var,
-                                 reader=self._lib_read_xy, labeler=self._lib_label)
+        return synthesize_spectral_profile(hit.get('peaks'), hit.get('intensities'))
 
     # ---------- NIST WebBook (online, on demand) ----------
-
-    def nist_run_search(self):
-        query = self.ent_nist_query.get().strip()
-        self.nist_results_list.delete(0, tk.END)
-        self.nist_hits = []
-        if not query:
-            self.nist_status_var.set("NIST: type a compound name, formula or CAS number.")
-            return
-        field = self.combo_nist_field.get() or "auto"
-        try:
-            cap = max(1, int(float(self.ent_nist_cap.get().strip())))
-        except ValueError:
-            cap = 25
-        self.nist_status_var.set("NIST: searching …")
-
-        def worker():
-            try:
-                species = nist_search(query, field=field, limit=cap)
-                # Expand each species into its individual IR spectra, so the
-                # user picks a phase/instrument rather than a compound.
-                hits = []
-                for sp in species:
-                    try:
-                        for s in nist_species_spectra(sp['id']):
-                            hits.append({**sp, 'index': s['index'],
-                                         'detail': s['description']})
-                    except Exception:
-                        hits.append({**sp, 'index': 0, 'detail': 'IR spectrum'})
-                    if len(hits) >= cap * 4:
-                        break
-                err = None
-            except Exception as e:                       # noqa: BLE001
-                hits, err = [], e
-            self.root.after(0, lambda: self._nist_show_hits(hits, err))
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _nist_show_hits(self, hits, err):
-        if err is not None:
-            self.nist_status_var.set(f"NIST search failed: {err}")
-            return
-        self.nist_hits = hits
-        if not hits:
-            self.nist_status_var.set("NIST: no species with IR spectra matched.")
-            return
-        for h in hits:
-            detail = (h.get('detail') or '')[:70]
-            self.nist_results_list.insert(
-                tk.END, f"{h['name']}  ·  #{h.get('index', 0)}" +
-                        (f"  ·  {detail}" if detail else ""))
-        self.nist_status_var.set(
-            f"NIST: {len(hits)} spectra across {len({h['id'] for h in hits})} species. "
-            f"Select and overlay; double-click opens the NIST page.")
-
-    def _nist_selected(self):
-        sel = self.nist_results_list.curselection()
-        if not sel or sel[0] >= len(self.nist_hits):
-            return None
-        return self.nist_hits[sel[0]]
-
-    def _nist_open_selected_page(self, event=None):
-        hit = self._nist_selected()
-        if hit:
-            webbrowser.open_new_tab(hit.get('url') or nist_species_url(hit['id']))
 
     @staticmethod
     def _nist_label(hit):
         return f"NIST: {hit['name']} (#{hit.get('index', 0)})"
-
-    def nist_overlay_selected(self):
-        hit = self._nist_selected()
-        if not hit:
-            self.nist_status_var.set("NIST: select a search result first.")
-            return
-        self.nist_status_var.set(f"NIST: downloading {hit['name']} …")
-
-        def worker():
-            try:
-                x, y, _ = nist_fetch_ir(hit['id'], hit.get('index', 0))
-                err = None
-            except Exception as e:                       # noqa: BLE001
-                x = y = None
-                err = e
-
-            def done():
-                if err is not None:
-                    self.nist_status_var.set(f"NIST: could not fetch that spectrum — {err}")
-                    return
-                self.save_to_history()
-                self._add_reference(x, y, self._nist_label(hit),
-                                    f"__ref_nist_{hit['id']}_{hit.get('index', 0)}",
-                                    rruff_name=hit['name'], rruff_id=hit['id'],
-                                    rruff_url_=hit.get('url') or nist_species_url(hit['id']))
-                self.replot_and_refresh_canvas()
-                self.nist_status_var.set(f"NIST: overlaid {hit['name']}.")
-            self.root.after(0, done)
-
-        threading.Thread(target=worker, daemon=True).start()
 
     def _nist_stop_scan(self):
         self._nist_scan_cancel = True

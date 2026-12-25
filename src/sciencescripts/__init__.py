@@ -22,6 +22,7 @@ __all__ = [
     "build_rruff_ir_library",
     "build_rruff_powder_library",
     "make_libraries_manifest",
+    "repack_library",
 ]
 
 try:                                    # installed

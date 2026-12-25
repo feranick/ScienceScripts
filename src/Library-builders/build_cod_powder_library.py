@@ -90,19 +90,13 @@ _ELEMENT_TOKEN = re.compile(r"([A-Z][a-z]?)(\d*\.?\d*)")
 # ============================================================================
 
 
-def _ds(group, name, data, gzip_min=1024):
-    """Create a dataset, compressing only when the array is big enough to gain.
-
-    gzip on a 60-value array is a net loss: HDF5 stores a chunk index and filter
-    pipeline per dataset, which outweighs any compression of so few values. A
-    195k-entry peaks library measured 1423 MB compressed and 597 MB not. Curves
-    run to thousands of points and do compress, hence the size test rather than
-    dropping compression outright.
-    """
-    arr = np.asarray(data)
-    if arr.size >= gzip_min:
-        return group.create_dataset(name, data=arr, compression="gzip")
-    return group.create_dataset(name, data=arr)
+try:
+    from sciencescripts._math import broaden_peaks as broaden
+    from sciencescripts._h5lib import h5_create_dataset as _ds
+except ImportError:
+    sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+    from sciencescripts._math import broaden_peaks as broaden
+    from sciencescripts._h5lib import h5_create_dataset as _ds
 
 
 def elements_in_formula(formula):
@@ -290,21 +284,7 @@ def compute_pattern(cif_text, wavelength, tt_range, calc=None):
     return np.asarray(pat.x, dtype=float), np.asarray(pat.y, dtype=float)
 
 
-def broaden(peaks_x, peaks_y, xmin, xmax, step, sigma):
-    """Gaussian-broaden a stick pattern onto a grid, normalised to 100.
-    Matches the broadening the app uses for reference overlays."""
-    x = np.arange(xmin, xmax + step, step)
-    y = np.zeros_like(x)
-    pad = 6.0 * sigma
-    n = x.size
-    for c, h in zip(peaks_x, peaks_y):
-        i0 = max(0, int(np.floor((c - pad - xmin) / step)))
-        i1 = min(n, int(np.ceil((c + pad - xmin) / step)) + 1)
-        if i1 > i0:
-            y[i0:i1] += h * np.exp(-((x[i0:i1] - c) / sigma) ** 2)
-    if y.size and y.max() > 0:
-        y = y / y.max() * 100.0
-    return x, y
+# broaden() is imported from sciencescripts._math.broaden_peaks above.
 
 
 # ============================================================================

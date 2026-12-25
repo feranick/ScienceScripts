@@ -1,135 +1,22 @@
 import os
-import pandas as pd
+import sys
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
-import xml.etree.ElementTree as ET
 
+try:
+    from xrd_converter_core import (
+        extract_experimental_parameters,
+        list_xrd_files,
+        process_xrd_data,
+    )
+except ImportError:
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from xrd_converter_core import (
+        extract_experimental_parameters,
+        list_xrd_files,
+        process_xrd_data,
+    )
 
-def _xrdml_ns(root):
-    if root.tag.startswith('{'):
-        return {'x': root.tag[1:root.tag.index('}')]}
-    return {}
-
-
-def _xrdml_find(el, path, ns):
-    if ns:
-        return el.find(path, ns)
-    return el.find(path.replace('x:', ''))
-
-# ==========================================
-# PARSING ENGINE CORE LOGIC
-# ==========================================
-
-def process_xrd_data(input_file, output_file):
-    """Parses .csv or .xrdml file, isolating the core Angle and Intensity variables."""
-    ext = os.path.splitext(input_file)[1].lower()
-    
-    if ext == '.csv':
-        skiprows = 0
-        try:
-            with open(input_file, 'r', encoding='utf-8', errors='ignore') as f:
-                for idx, line in enumerate(f):
-                    if '[Scan points]' in line:
-                        skiprows = idx + 1
-                        break
-            if skiprows == 0:
-                return False, "Could not find explicit data points identifier block."
-            df = pd.read_csv(input_file, skiprows=skiprows)
-            df.columns = df.columns.str.strip()
-            if 'Angle' in df.columns and 'Intensity' in df.columns:
-                df[['Angle', 'Intensity']].to_csv(output_file, index=False)
-                return True, "Success"
-            return False, "Required structural columns were missing."
-        except Exception as e:
-            return False, str(e)
-
-    elif ext == '.xrdml':
-        try:
-            tree = ET.parse(input_file)
-            root = tree.getroot()
-            ns = _xrdml_ns(root)
-            
-            counts_el = _xrdml_find(root, './/x:counts', ns)
-            if counts_el is None or not counts_el.text:
-                return False, "Missing counts elements."
-            counts = [float(c) for c in counts_el.text.split()]
-            
-            pos_el = _xrdml_find(root, './/x:positions[@axis="2Theta"]', ns)
-            if pos_el is None:
-                return False, "Missing angular positions maps."
-                
-            list_pos = _xrdml_find(pos_el, 'x:listPosition', ns)
-            if list_pos is not None and list_pos.text:
-                angles = [float(a) for a in list_pos.text.split()]
-            else:
-                start_el = _xrdml_find(pos_el, 'x:startPosition', ns)
-                end_el = _xrdml_find(pos_el, 'x:endPosition', ns)
-                if start_el is not None and end_el is not None:
-                    start_val, end_val = float(start_el.text), float(end_el.text)
-                    n = len(counts)
-                    angles = [start_val + i * ((end_val - start_val) / (n - 1)) for i in range(n)] if n > 1 else [start_val]
-                else:
-                    return False, "Unable to resolve coordinates boundaries."
-                    
-            if len(angles) != len(counts):
-                return False, "Vector array lengths misaligned."
-                
-            pd.DataFrame({'Angle': angles, 'Intensity': counts}).to_csv(output_file, index=False)
-            return True, "Success"
-        except Exception as e:
-            return False, str(e)
-            
-    return False, "Unsupported system extension type."
-
-def extract_experimental_parameters(input_file):
-    """Cross-parses structural file types to feed the telemetry interface."""
-    ext = os.path.splitext(input_file)[1].lower()
-    parameters = {}
-    
-    if ext == '.csv':
-        target_keys = {
-            "Sample identification": "Sample ID", "Anode material": "Anode Material",
-            "K-Alpha1 wavelength": "K-Alpha1 Wavelength (Å)", "Generator voltage": "Generator Voltage (kV)",
-            "Tube current": "Tube Current (mA)", "Scan range": "Scan Range (2θ)", "File date and time": "Scan Date/Time"
-        }
-        try:
-            with open(input_file, 'r', encoding='utf-8', errors='ignore') as f:
-                for line in f:
-                    if '[Scan points]' in line: break
-                    if ',' in line:
-                        parts = [p.strip() for p in line.split(',')]
-                        if parts[0] in target_keys:
-                            parameters[target_keys[parts[0]]] = " to ".join(parts[1:]) if parts[0] == "Scan range" else ", ".join(parts[1:])
-        except Exception: pass
-            
-    elif ext == '.xrdml':
-        try:
-            tree = ET.parse(input_file)
-            root = tree.getroot()
-            ns = _xrdml_ns(root)
-            
-            s_id = _xrdml_find(root, './/x:sample/x:id', ns)
-            if s_id is not None: parameters['Sample ID'] = s_id.text
-            anode = _xrdml_find(root, './/x:anodeMaterial', ns)
-            if anode is not None: parameters['Anode Material'] = anode.text
-            wl = _xrdml_find(root, './/x:kAlpha1', ns)
-            if wl is not None: parameters['K-Alpha1 Wavelength (Å)'] = wl.text
-            kv = _xrdml_find(root, './/x:tension', ns)
-            if kv is not None: parameters['Generator Voltage (kV)'] = f"{kv.text} {kv.attrib.get('unit','kV')}"
-            ma = _xrdml_find(root, './/x:current', ns)
-            if ma is not None: parameters['Tube Current (mA)'] = f"{ma.text} {ma.attrib.get('unit','mA')}"
-            dt = _xrdml_find(root, './/x:startTimeStamp', ns)
-            if dt is not None: parameters['Scan Date/Time'] = dt.text
-            start_p = _xrdml_find(root, './/x:positions[@axis="2Theta"]/x:startPosition', ns)
-            end_p = _xrdml_find(root, './/x:positions[@axis="2Theta"]/x:endPosition', ns)
-            if start_p is not None and end_p is not None: parameters['Scan Range (2θ)'] = f"{start_p.text} to {end_p.text}"
-        except Exception: pass
-            
-    return parameters
-
-# ==========================================
-# GRAPHICAL INTERFACE PRESENTATION
-# ==========================================
 
 class XRDConverterGUI:
     def __init__(self, root):
@@ -137,7 +24,7 @@ class XRDConverterGUI:
         self.root.title("XRD Multi-Format Converter")
         self.root.geometry("580x420")
         self.root.resizable(False, False)
-        
+
         style = ttk.Style()
         style.theme_use('clam')
 
@@ -198,18 +85,25 @@ class XRDConverterGUI:
     def browse_file(self):
         filename = filedialog.askopenfilename(
             title="Open XRD Track Target",
-            filetypes=[("XRD Data Configurations", ("*.csv", "*.xrdml")), ("CSV Formats", "*.csv"), ("Native XRDML Xml", "*.xrdml"), ("All Files", "*.*")]
+            filetypes=[
+                ("XRD Data Configurations", ("*.csv", "*.xrdml")),
+                ("CSV Formats", "*.csv"),
+                ("Native XRDML Xml", "*.xrdml"),
+                ("All Files", "*.*"),
+            ],
         )
-        if filename: self.file_path_var.set(filename)
+        if filename:
+            self.file_path_var.set(filename)
 
     def browse_folder(self):
         directory = filedialog.askdirectory(title="Locate Batch Run Repository Directory Target")
-        if directory: self.folder_path_var.set(directory)
+        if directory:
+            self.folder_path_var.set(directory)
 
     def convert_single_file(self):
         file_path = self.file_path_var.get()
         if not file_path or not os.path.isfile(file_path):
-            messagebox.showerror("System Error", "Please map onto a functional source data module first.")
+            messagebox.showerror("System Error", "Please select a valid source file first.")
             return
 
         dir_name = os.path.dirname(file_path)
@@ -221,13 +115,14 @@ class XRDConverterGUI:
             params = extract_experimental_parameters(file_path)
             self.param_text.config(state="normal")
             self.param_text.delete("1.0", tk.END)
-            
-            summary_text = f"File processed: {os.path.basename(file_path)}\n" + "="*50 + "\n"
+
+            summary_text = f"File processed: {os.path.basename(file_path)}\n" + "=" * 50 + "\n"
             if params:
-                for k, v in params.items(): summary_text += f"{k:<25}: {v}\n"
+                for k, v in params.items():
+                    summary_text += f"{k:<25}: {v}\n"
             else:
-                summary_text += "No index telemetry properties metadata sets isolated safely."
-                
+                summary_text += "No experimental parameter metadata found."
+
             self.param_text.insert("1.0", summary_text)
             self.param_text.config(state="disabled")
             messagebox.showinfo("Operation Complete", f"Data normalized successfully:\n{output_file}")
@@ -237,18 +132,12 @@ class XRDConverterGUI:
     def convert_batch_folder(self):
         folder_path = self.folder_path_var.get()
         if not folder_path or not os.path.isdir(folder_path):
-            messagebox.showerror("Validation Boundary Check Failure", "Verify search folder directories path correctness.")
+            messagebox.showerror("Validation Error", "Verify the selected folder path.")
             return
 
-        files = sorted(
-            entry.path for entry in os.scandir(folder_path)
-            if entry.is_file()
-            and os.path.splitext(entry.name)[1].lower() in ('.csv', '.xrdml')
-            and not entry.name.startswith('clean_')
-        )
-
+        files = list_xrd_files(folder_path)
         if not files:
-            messagebox.showwarning("Empty Target", "No matching index formats encountered.")
+            messagebox.showwarning("Empty Target", "No matching .csv or .xrdml files found.")
             return
 
         output_folder = os.path.join(folder_path, "processed_xrd_data")
@@ -268,7 +157,8 @@ class XRDConverterGUI:
         summary = f"Successfully structured {success_count} / {len(files)} records.\nLocation: {output_folder}"
         if errors:
             summary += "\n\nFailed:\n" + "\n".join(errors[:10])
-        messagebox.showinfo("Processing Cycle Finish", summary)
+        messagebox.showinfo("Processing Complete", summary)
+
 
 if __name__ == "__main__":
     root = tk.Tk()

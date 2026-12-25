@@ -205,12 +205,12 @@ python build_cod_powder_library.py --db3 cod-260101.db3 --inorganic \
 python build_cod_powder_library.py --db3 cod-260101.db3 --minerals-only \
        --mirror ./cod-cif-mirror --jobs 8 --out cod_minerals.h5
 python build_cod_powder_library.py --db3 cod-260101.db3 --minerals-only \
-       --mirror ./cod-cif-mirror --jobs 8 --peaks-only --max-peaks 60 \
+       --mirror ./cod-cif-mirror --jobs 8 --peaks-only --max-peaks 60 --flat \
        --out cod_minerals_web.h5
 
-# 3) Organic — C+H (~448k). Peaks-only for both; full curves would be ~15 GB.
+# 3) Organic — C+H (~448k). Peaks-only + --flat for both; full curves would be ~15 GB.
 python build_cod_powder_library.py --db3 cod-260101.db3 --organic \
-       --mirror ./cod-cif-mirror --jobs 8 --peaks-only --max-peaks 60 \
+       --mirror ./cod-cif-mirror --jobs 8 --peaks-only --max-peaks 60 --flat \
        --out cod_organic.h5
 ```
 
@@ -248,7 +248,7 @@ HTML error page saved with an `.h5` extension, `index.html`. Options:
 `--dry-run` to preview, `--keep-labels` so hand-edited labels survive a
 re-scan, `--include`/`--exclude` to filter, `--out` for a different path.
 
-`--max-peaks 60` keeps the 60 strongest reflections`--max-peaks 60` keeps the 60 strongest reflections, which is far more than
+`--max-peaks 60` keeps the 60 strongest reflections, which is far more than
 peak matching needs and still resolves crowded low-symmetry patterns. Drop to
 30 if you want the organic set smaller; raise it if you overlay peaks-only
 references and want a denser rebuilt profile.
@@ -297,7 +297,7 @@ each. They are now a single panel with one search box:
 
 **Multi-library manager.** Load several libraries (inorganic + minerals +
 organic) and toggle which are active. The set is remembered across launches —
-`cod_libraries.json` next to the script in the desktop app, IndexedDB in the
+`~/.xrd_plotter_cod_libraries.json` in the desktop app, IndexedDB in the
 browser — so you set it up once and just toggle thereafter.
 
 Peaks-only libraries are supported everywhere: the overlay curve is rebuilt from

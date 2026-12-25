@@ -97,6 +97,14 @@ except ImportError:
     sys.exit("This tool needs h5py:  pip install h5py")
 
 try:
+    from sciencescripts._h5lib import atomic_write_text, h5_create_dataset as _ds
+    from sciencescripts._jcamp import _asdf_expand, _asdf_tokenize, parse_jcamp_dx as _parse_jcamp_dx
+except ImportError:
+    sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+    from sciencescripts._h5lib import atomic_write_text, h5_create_dataset as _ds
+    from sciencescripts._jcamp import _asdf_expand, _asdf_tokenize, parse_jcamp_dx as _parse_jcamp_dx
+
+try:
     from scipy.signal import find_peaks
     _HAVE_SCIPY = True
 except ImportError:
@@ -117,21 +125,6 @@ DEFAULT_UA = ("Mozilla/5.0 (compatible; Raman-Toolkit-ROD-builder/1.0; "
 # ============================================================================
 # HTTP with an on-disk cache
 # ============================================================================
-
-
-def _ds(group, name, data, gzip_min=1024):
-    """Create a dataset, compressing only when the array is big enough to gain.
-
-    gzip on a 60-value array is a net loss: HDF5 stores a chunk index and filter
-    pipeline per dataset, which outweighs any compression of so few values. A
-    195k-entry peaks library measured 1423 MB compressed and 597 MB not. Curves
-    run to thousands of points and do compress, hence the size test rather than
-    dropping compression outright.
-    """
-    arr = np.asarray(data)
-    if arr.size >= gzip_min:
-        return group.create_dataset(name, data=arr, compression="gzip")
-    return group.create_dataset(name, data=arr)
 
 
 def _cache_path(cache_dir, rid, ext):
@@ -166,11 +159,7 @@ def fetch_entry_file(rid, ext, cfg):
 
     url = (ROD_JDX_URL if ext == "jdx" else ROD_CIF_URL).format(rid=rid)
     text = http_get(url, cfg)
-    os.makedirs(cfg["cache"], exist_ok=True)
-    tmp_path = path + ".tmp"
-    with open(tmp_path, "w", encoding="utf-8") as fh:
-        fh.write(text)
-    os.replace(tmp_path, path)
+    atomic_write_text(path, text)
     time.sleep(cfg["pause"])
     return text
 
@@ -302,175 +291,12 @@ def discover_ids(args, cfg):
 
 
 # ============================================================================
-# JCAMP-DX parsing (ROD serves ##XYPOINTS=(XY..XY))
+# JCAMP-DX parsing (delegated to shared sciencescripts._jcamp)
 # ============================================================================
 
-_JDX_HEADER = re.compile(r"^\s*##\s*([^=]+?)\s*=\s*(.*)$")
-_NUMBER = re.compile(r"[-+]?\d*\.?\d+(?:[EeDd][-+]?\d+)?")
-_ASDF_SQZ = {'@': '0', 'A': '1', 'B': '2', 'C': '3', 'D': '4', 'E': '5',
-             'F': '6', 'G': '7', 'H': '8', 'I': '9',
-             'a': '-1', 'b': '-2', 'c': '-3', 'd': '-4', 'e': '-5',
-             'f': '-6', 'g': '-7', 'h': '-8', 'i': '-9'}
-_ASDF_DIF = {'%': '0', 'J': '1', 'K': '2', 'L': '3', 'M': '4', 'N': '5',
-             'O': '6', 'P': '7', 'Q': '8', 'R': '9',
-             'j': '-1', 'k': '-2', 'l': '-3', 'm': '-4', 'n': '-5',
-             'o': '-6', 'p': '-7', 'q': '-8', 'r': '-9'}
-_ASDF_DUP = {'S': '1', 'T': '2', 'U': '3', 'V': '4', 'W': '5', 'X': '6',
-             'Y': '7', 'Z': '8', 's': '9'}
-_AFFN_NUM = re.compile(r'^[+-]?(?:\d+\.?\d*|\.\d+)(?:[EeDd][+-]?\d+)?$')
-
-
-def _asdf_tokenize(line, has_asdf=True):
-    if not has_asdf:
-        raw_parts = [p for p in re.split(r'[\s,;]+', line.strip()) if p]
-        if raw_parts and all(_AFFN_NUM.match(p) for p in raw_parts):
-            return [('num', p.replace('D', 'E').replace('d', 'e')) for p in raw_parts]
-    toks, cur, kind, from_asdf = [], '', None, False
-    n = len(line)
-
-    def flush():
-        nonlocal cur, kind, from_asdf
-        if cur not in ('', '-', '+'):
-            toks.append((kind or 'num', cur))
-        cur, kind, from_asdf = '', None, False
-
-    i = 0
-    while i < n:
-        ch = line[i]
-        if (not from_asdf and ch in 'eEdD' and cur
-                and (cur[-1].isdigit() or cur[-1] == '.')):
-            nxt = line[i + 1] if i + 1 < n else ''
-            nxt2 = line[i + 2] if i + 2 < n else ''
-            if (nxt in '+-' and nxt2.isdigit()) or ('.' in cur and nxt.isdigit() and not has_asdf):
-                cur += 'E'
-                if nxt in '+-':
-                    cur += nxt
-                    i += 2
-                    continue
-                i += 1
-                continue
-        if ch in _ASDF_SQZ:
-            flush(); cur, kind, from_asdf = _ASDF_SQZ[ch], 'num', True
-        elif ch in _ASDF_DIF:
-            flush(); cur, kind, from_asdf = _ASDF_DIF[ch], 'dif', True
-        elif ch in _ASDF_DUP:
-            flush(); cur, kind, from_asdf = _ASDF_DUP[ch], 'dup', True
-        elif ch in '+-':
-            flush(); cur, kind, from_asdf = ('' if ch == '+' else '-'), 'num', False
-        elif ch.isdigit() or ch == '.':
-            if kind is None:
-                kind = 'num'
-            cur += ch
-        else:
-            flush()
-        i += 1
-    flush()
-    return toks
-
-
-def _asdf_expand(tokens):
-    ys, last_dif, ended_dif = [], None, False
-    for kind, text in tokens:
-        try:
-            val = float(text)
-        except ValueError:
-            continue
-        if kind == 'dup':
-            if not ys:
-                continue
-            for _ in range(int(val) - 1):
-                ys.append(ys[-1] + last_dif if last_dif is not None else ys[-1])
-        elif kind == 'dif':
-            if not ys:
-                continue
-            last_dif = val
-            ys.append(ys[-1] + val)
-            ended_dif = True
-        else:
-            ys.append(val)
-            last_dif, ended_dif = None, False
-    return ys, ended_dif
-
-
 def parse_jcamp(text):
-    """Parses a ROD JCAMP-DX spectrum.
-
-    Returns (x, y, header_dict). Handles both (XY..XY) and (X++(Y..Y)) including
-    ASDF compression (SQZ/DIF/DUP) and scientific notation.
-    """
-    header, data_lines = {}, []
-    block = None          # which data-block tag opened the current run
-    collecting = False
-    for line in text.splitlines():
-        m = _JDX_HEADER.match(line)
-        if m:
-            key = m.group(1).strip().upper()
-            val = m.group(2).strip()
-            header[key] = val
-            if key in ("XYPOINTS", "XYDATA", "PEAK TABLE", "DATA TABLE"):
-                block = (key, val.upper())
-                collecting = True
-            else:
-                # Any other header (##END=, ##MOLFORM=, ...) closes the run.
-                # ROD puts several of these *after* the data, so `block` must
-                # survive; only collection stops.
-                collecting = False
-            continue
-        if collecting and line.strip():
-            data_lines.append(line)
-
-    if not data_lines or block is None:
-        raise ValueError("no data block found in JCAMP-DX")
-
-    def _num(k, default=None):
-        try:
-            return float(str(header[k]).replace("D", "E").replace("d", "e"))
-        except (KeyError, ValueError, TypeError):
-            return default
-
-    xf = _num("XFACTOR", 1.0) or 1.0
-    yf = _num("YFACTOR", 1.0) or 1.0
-    kind, form = block
-
-    if kind in ("XYPOINTS", "PEAK TABLE", "DATA TABLE") or "XY..XY" in form:
-        nums = [float(t.replace("D", "E").replace("d", "e"))
-                for t in _NUMBER.findall(" ".join(data_lines))]
-        if len(nums) < 4:
-            raise ValueError("too few data points")
-        if len(nums) % 2:
-            nums = nums[:-1]
-        arr = np.asarray(nums, dtype=float).reshape(-1, 2)
-        x, y = arr[:, 0] * xf, arr[:, 1] * yf
-    else:
-        has_asdf = any(re.search(r'[@A-CF-Za-cf-z%]', ln) for ln in data_lines)
-        ys, prev_dif = [], False
-        for raw in data_lines:
-            toks = _asdf_tokenize(raw, has_asdf=has_asdf)
-            if not toks:
-                continue
-            line_ys, ended_dif = _asdf_expand(toks[1:])
-            if prev_dif and ys and line_ys and abs(line_ys[0] - ys[-1]) <= max(1e-6, 1e-4 * abs(ys[-1])):
-                line_ys = line_ys[1:]
-            ys.extend(line_ys)
-            prev_dif = ended_dif
-        if len(ys) < 4:
-            raise ValueError("too few data points")
-        y = np.asarray(ys, dtype=float) * yf
-        n = len(y)
-        x0, x1, dx = _num("FIRSTX"), _num("LASTX"), _num("DELTAX")
-        # FIRSTX/LASTX are already in final units; do not double-scale by XFACTOR.
-        if x0 is not None and x1 is not None and n > 1:
-            x = np.linspace(x0, x1, n)
-        elif x0 is not None and dx is not None:
-            x = x0 + np.arange(n) * dx
-        else:
-            x = np.arange(n, dtype=float)
-
-    order = np.argsort(x)                       # some deposits run high->low
-    x, y = x[order], y[order]
-
-    good = np.isfinite(x) & np.isfinite(y)
-    x, y = x[good], y[good]
+    """Parse a ROD JCAMP-DX spectrum -> (x, y, header_dict)."""
+    x, y, header = _parse_jcamp_dx(text)
     if x.size < 5:
         raise ValueError("fewer than 5 finite points")
     return x, y, header
@@ -809,8 +635,6 @@ def build_library(ids, args, cfg):
             g.attrs["cod_id"] = meta["cod_id"]
             g.attrs["url"] = ROD_PAGE_URL.format(rid=rid)
             g.attrs["cod_url"] = COD_PAGE_URL.format(cid=meta["cod_id"]) if meta["cod_id"] else ""
-            g.attrs["peaks"] = px.astype("float32")   # attribute copy for loaders
-                                                      # that read peaks from attrs
             g.attrs["mineral"] = meta["mineral"]
             g.attrs["formula"] = meta["formula"]
             g.attrs["laser_nm"] = meta["laser_nm"]

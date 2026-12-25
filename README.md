@@ -41,6 +41,7 @@ second) and about 0.2 ms per hover.
     src/XRD/     xrd_plotter.py    xrd_plotter.html    converter/
     src/Raman/   raman_plotter.py  raman_plotter.html
     src/FTIR/    ftir_plotter.py   ftir_plotter.html
+    src/web/     (shared HTML/CSS/JS sources + build_html.py)
     src/Library-builders/
 
 ### Installing
@@ -54,9 +55,14 @@ python -m build --wheel
 python -m pip install dist/sciencescripts-*.whl
 ```
 
-That puts ten commands on PATH: `xrd-plotter`, `raman-plotter`, `ftir-plotter`,
-the six `build-*-library` builders, and `make-libraries-manifest`. Every script
-still runs directly from a checkout exactly as before.
+That puts eleven commands on PATH: `xrd-plotter`, `raman-plotter`, `ftir-plotter`,
+the six `build-*-library` builders, `make-libraries-manifest`, and
+`repack-library`. Every script still runs directly from a checkout exactly as
+before.
+
+To edit the standalone HTML plotters, edit the shared sources in `src/web/` and
+regenerate all three pages with `python src/web/build_html.py` (or `--check` to
+verify they are up to date).
 
 Optional extras cover the dependencies that are imported lazily, so the base
 install stays small: `[cod]` for computing powder patterns from COD structures,
@@ -156,7 +162,7 @@ lists what it finds with sizes and a **Load** button — nothing is downloaded
 until asked, since a library can be tens or hundreds of MB.
 
 A browser cannot list a directory (HTTP has no such call), so discovery tries, in
-order: `?codlib=`/`?rodlib=`/`?speclib=` on the URL → a `libraries.json` manifest
+order: `?codlib=`/`?rodlib=`/`?lib=` on the URL → a `libraries.json` manifest
 → the server's directory index → a set of conventional filenames. **The manifest
 is the reliable option**, and the only one that can give a library a readable
 name. Under `file://` none of it works and libraries must be added by hand.

@@ -533,7 +533,6 @@ def build(wav, spectra, meta_rows, args):
             g.attrs["cod_id"] = ""
             g.attrs["url"] = OPENSPECY_URL
             g.attrs["cod_url"] = ""
-            g.attrs["peaks"] = px.astype("float32")
             g.attrs["mineral"] = ""
             g.attrs["formula"] = _pick(row, FORMULA_COLUMNS)
             g.attrs["material_class"] = _pick(row, ("material_class", "polymer_class"))

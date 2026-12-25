@@ -28,12 +28,30 @@ import sys
 import time
 import argparse
 import zipfile
-import urllib.request
 from datetime import datetime, timezone
 
 import numpy as np
-from scipy.signal import find_peaks
 import h5py
+
+try:
+    from sciencescripts._math import broaden_peaks, detect_reference_peaks as _detect_peaks
+    from sciencescripts._h5lib import h5_create_dataset
+    from sciencescripts._rruff_builder import (
+        discover_datasets as _discover_single,
+        fetch_zip as _fetch_zip_urls,
+        http_get as _rruff_http_get,
+        sanitize_group_name,
+    )
+except ImportError:
+    sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+    from sciencescripts._math import broaden_peaks, detect_reference_peaks as _detect_peaks
+    from sciencescripts._h5lib import h5_create_dataset
+    from sciencescripts._rruff_builder import (
+        discover_datasets as _discover_single,
+        fetch_zip as _fetch_zip_urls,
+        http_get as _rruff_http_get,
+        sanitize_group_name,
+    )
 
 # Primary host + mirror; the '/powder/' path is the XY collection, '/dif/' the DIF one.
 DEFAULT_BASE = "https://rruff.info/zipped_data_files/powder/"
@@ -49,24 +67,8 @@ LIBRARY_VERSION = 1
 SYNTH_MIN, SYNTH_MAX, SYNTH_STEP, SYNTH_SIGMA = 5.0, 90.0, 0.02, 0.10
 
 
-# ---------------------------------------------------------------------------
-# Peak detection (continuous profiles) — identical to the XRD tool's algorithm.
-# ---------------------------------------------------------------------------
 def detect_reference_peaks(x, y, max_peaks=60, min_prominence=0.02):
-    x = np.asarray(x, dtype=float)
-    y = np.asarray(y, dtype=float)
-    if len(y) < 5:
-        return np.array([], dtype=np.float32)
-    rng = np.ptp(y)
-    if rng <= 0:
-        return np.array([], dtype=np.float32)
-    yn = (y - y.min()) / rng
-    peaks, props = find_peaks(yn, prominence=min_prominence, distance=2)
-    if len(peaks) == 0:
-        return np.array([], dtype=np.float32)
-    proms = props.get('prominences', np.ones(len(peaks)))
-    order = np.argsort(proms)[::-1][:max_peaks]
-    return np.sort(x[peaks[order]]).astype(np.float32)
+    return _detect_peaks(x, y, max_peaks=max_peaks, min_prominence=min_prominence, distance=2).astype(np.float32)
 
 
 # ---------------------------------------------------------------------------
@@ -79,17 +81,7 @@ _REF_DATA_ROW = re.compile(r'^\d+\.\d+(?:\s+-?\d+){3,4}$')
 
 def _synth_profile(tth, inten):
     """Gaussian-broadens a peak list onto a 2-theta grid for display/overlay."""
-    x = np.arange(SYNTH_MIN, SYNTH_MAX + SYNTH_STEP, SYNTH_STEP)
-    y = np.zeros_like(x)
-    pad = 6.0 * SYNTH_SIGMA
-    n = x.size
-    for c, h in zip(tth, inten):
-        i0 = max(0, int(np.floor((c - pad - SYNTH_MIN) / SYNTH_STEP)))
-        i1 = min(n, int(np.ceil((c + pad - SYNTH_MIN) / SYNTH_STEP)) + 1)
-        if i1 > i0:
-            y[i0:i1] += h * np.exp(-((x[i0:i1] - c) / SYNTH_SIGMA) ** 2)
-    if y.size and y.max() > 0:
-        y = y / y.max() * 100.0
+    x, y = broaden_peaks(tth, inten, SYNTH_MIN, SYNTH_MAX, SYNTH_STEP, SYNTH_SIGMA)
     return x.astype(np.float32), y.astype(np.float32)
 
 
@@ -230,9 +222,7 @@ def meta_from_filename(fname):
 # Download / discovery
 # ---------------------------------------------------------------------------
 def _http_get(url, timeout=180):
-    req = urllib.request.Request(url, headers={"User-Agent": "rruff-powder-builder/1.0"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read()
+    return _rruff_http_get(url, timeout=timeout, user_agent="rruff-powder-builder/1.0")
 
 
 def _base_variants(base_url):
@@ -252,57 +242,15 @@ def _base_variants(base_url):
 
 def discover_datasets(base_url):
     for b in _base_variants(base_url):
-        try:
-            html = _http_get(b, timeout=60).decode('utf-8', errors='ignore')
-        except Exception:
-            continue
-        names = re.findall(r'href="([^"?]+\.zip)"', html, flags=re.IGNORECASE)
-        out = []
-        for n in names:
-            stem = os.path.splitext(os.path.basename(n))[0]
-            if stem and stem not in out:
-                out.append(stem)
+        out = _discover_single(b, timeout=60, user_agent="rruff-powder-builder/1.0")
         if out:
             return out, b
     return [], None
 
 
 def fetch_zip(dataset, base_url, cache_dir, refresh=False):
-    os.makedirs(cache_dir, exist_ok=True)
-    dest = os.path.join(cache_dir, f"{dataset}.zip")
-    if os.path.exists(dest) and not refresh and os.path.getsize(dest) > 0:
-        print(f"  [cache] {dataset}.zip ({os.path.getsize(dest)//1024} KB)")
-        return dest
-    last_err = None
-    for b in _base_variants(base_url):
-        url = b + dataset + ".zip"
-        try:
-            print(f"  [download] {url}")
-            blob = _http_get(url)
-            tmp = dest + ".tmp"
-            with open(tmp, 'wb') as f:
-                f.write(blob)
-            os.replace(tmp, dest)
-            print(f"            saved {len(blob)//1024} KB")
-            return dest
-        except Exception as e:
-            last_err = e
-            print(f"            failed: {e}")
-    raise IOError(f"Could not download {dataset}.zip: {last_err}")
-
-
-# ---------------------------------------------------------------------------
-# Build
-# ---------------------------------------------------------------------------
-def sanitize_group_name(stem, existing):
-    g = re.sub(r'[^A-Za-z0-9._-]+', '_', stem).strip('_') or "ref"
-    base = g
-    i = 1
-    while g in existing:
-        i += 1
-        g = f"{base}_{i}"
-    existing.add(g)
-    return g
+    return _fetch_zip_urls(dataset, _base_variants(base_url), cache_dir,
+                           refresh=refresh, user_agent="rruff-powder-builder/1.0")
 
 
 def build_library(datasets, base_url, out_path, cache_dir, refresh=False,
@@ -369,17 +317,17 @@ def build_library(datasets, base_url, out_path, cache_dir, refresh=False,
                 url = meta.get('URL', '')
                 gname = sanitize_group_name(os.path.splitext(os.path.basename(m))[0], used_names)
                 g = grp_root.create_group(gname)
-                g.create_dataset('x', data=x, compression='gzip', compression_opts=4)
-                g.create_dataset('y', data=y, compression='gzip', compression_opts=4)
+                h5_create_dataset(g, 'x', x)
+                h5_create_dataset(g, 'y', y)
+                h5_create_dataset(g, 'peaks', np.asarray(peaks, dtype=np.float32))
                 if inten is not None and inten.size == peaks.size and peaks.size > 0:
-                    g.create_dataset('intensities', data=np.asarray(inten, dtype=np.float32))
+                    h5_create_dataset(g, 'intensities', np.asarray(inten, dtype=np.float32))
                 g.attrs['name'] = name
                 g.attrs['rruff_id'] = rid
                 g.attrs['url'] = url
                 g.attrs['quality'] = ds
                 g.attrs['wavelength'] = meta.get('WAVELENGTH', '')
                 g.attrs['source_file'] = os.path.basename(m)
-                g.attrs['peaks'] = np.asarray(peaks, dtype=np.float32)
                 total += 1
             zf.close()
 
