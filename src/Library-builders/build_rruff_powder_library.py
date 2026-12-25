@@ -24,7 +24,6 @@ Requires:  pip install numpy scipy h5py
 
 import os
 import re
-import io
 import sys
 import time
 import argparse
@@ -90,9 +89,9 @@ def _synth_profile(tth, inten):
 
 
 def parse_rruff_powder(text):
-    """Returns (x, y, peaks_or_None, meta) for any RRUFF powder collection.
+    """Returns (x, y, peaks_or_None, inten_or_None, meta) for any RRUFF powder collection.
 
-    XY profile          -> x,y are the pattern; peaks is None (detect later).
+    XY profile          -> x,y are the pattern; peaks/inten are None (detect later).
     DIF table           -> peaks + intensities from the table; x,y synthesized.
     refinement_data     -> peaks (2-theta) with uniform intensity; x,y synthesized.
     refinement_output   -> peaks (observed 2-theta), uniform intensity; x,y synthesized.
@@ -137,33 +136,51 @@ def parse_rruff_powder(text):
             if clamp(a):
                 tth.append(a); inten.append(b)
         if tth:
-            x, y = _synth_profile(tth, inten)
-            return x, y, np.array(tth, dtype=np.float32), meta
+            pk = np.array(tth, dtype=np.float32)
+            it = np.array(inten, dtype=np.float32)
+            order = np.argsort(pk)
+            pk, it = pk[order], it[order]
+            x, y = _synth_profile(pk, it)
+            return x, y, pk, it, meta
 
     # --- refinement_output_data: REFINE program listing -----------------
     if 'PROGRAM REFINE' in upper or ('OBSERVED' in upper and 'CALCULATED' in upper):
         tth = []
+        in_table = False
         for raw in lines:
+            u = raw.upper()
+            if 'OBSERVED' in u and 'CALCULATED' in u:
+                in_table = True
+                continue
+            if not in_table and 'PROGRAM REFINE' not in upper:
+                continue
             parts = raw.split()
             if len(parts) < 6:
                 continue
             try:
+                # Require observed 2theta, calculated 2theta, and numeric residual/d columns
                 a = float(parts[0])
+                b = float(parts[1])
+                float(parts[2])
             except ValueError:
                 continue
-            if clamp(a):
+            if clamp(a) and clamp(b) and abs(a - b) < 5.0:
                 tth.append(a)
         if tth:
-            x, y = _synth_profile(tth, [100.0] * len(tth))
-            return x, y, np.array(tth, dtype=np.float32), meta
+            pk = np.sort(np.array(tth, dtype=np.float32))
+            it = np.full(pk.size, 100.0, dtype=np.float32)
+            x, y = _synth_profile(pk, it)
+            return x, y, pk, it, meta
 
     # --- refinement_data: "2theta  h k l  [wave#]" ----------------------
     ref_rows = [l.strip() for l in lines if _REF_DATA_ROW.match(l.strip())]
     if len(ref_rows) >= 3:
         tth = [float(r.split()[0]) for r in ref_rows if clamp(float(r.split()[0]))]
         if tth:
-            x, y = _synth_profile(tth, [100.0] * len(tth))
-            return x, y, np.array(tth, dtype=np.float32), meta
+            pk = np.sort(np.array(tth, dtype=np.float32))
+            it = np.full(pk.size, 100.0, dtype=np.float32)
+            x, y = _synth_profile(pk, it)
+            return x, y, pk, it, meta
 
     # --- XY: continuous two-column profile ------------------------------
     xs, ys = [], []
@@ -184,7 +201,12 @@ def parse_rruff_powder(text):
         except ValueError:
             continue  # e.g. the "X  Y" column header
         xs.append(xv); ys.append(yv)
-    return np.array(xs, dtype=np.float32), np.array(ys, dtype=np.float32), None, meta
+    x = np.array(xs, dtype=np.float32)
+    y = np.array(ys, dtype=np.float32)
+    if x.size > 1:
+        order = np.argsort(x)
+        x, y = x[order], y[order]
+    return x, y, None, None, meta
 
 
 def meta_from_filename(fname):
@@ -252,8 +274,10 @@ def fetch_zip(dataset, base_url, cache_dir, refresh=False):
         try:
             print(f"  [download] {url}")
             blob = _http_get(url)
-            with open(dest, 'wb') as f:
+            tmp = dest + ".tmp"
+            with open(tmp, 'wb') as f:
                 f.write(blob)
+            os.replace(tmp, dest)
             print(f"            saved {len(blob)//1024} KB")
             return dest
         except Exception as e:
@@ -283,6 +307,7 @@ def build_library(datasets, base_url, out_path, cache_dir, refresh=False,
         if found:
             print(f"Discovered {len(found)} sets from {used_base}")
             datasets = found
+            base_url = used_base
         else:
             print("Directory listing unavailable; using default set names.")
             datasets = DEFAULT_DATASETS
@@ -297,6 +322,8 @@ def build_library(datasets, base_url, out_path, cache_dir, refresh=False,
         h5.attrs['Version'] = LIBRARY_VERSION
         h5.attrs['Created'] = datetime.now(timezone.utc).isoformat()
         h5.attrs['Source'] = base_url
+        h5.attrs['source'] = 'RRUFF'
+        h5.attrs['storage'] = 'curve+peaks'
         grp_root = h5.create_group('spectra')
 
         for ds in datasets:
@@ -318,13 +345,19 @@ def build_library(datasets, base_url, out_path, cache_dir, refresh=False,
                 except Exception:
                     skipped += 1
                     continue
-                x, y, peaks, meta = parse_rruff_powder(text)
+                x, y, peaks, inten, meta = parse_rruff_powder(text)
                 if x.size < 3:
                     skipped += 1
                     continue
                 if peaks is None:
                     peaks = detect_reference_peaks(x, y, max_peaks=max_peaks,
                                                    min_prominence=min_prominence)
+                elif max_peaks and peaks.size > max_peaks:
+                    if inten is not None and inten.size == peaks.size:
+                        keep = np.sort(np.argsort(inten)[::-1][:max_peaks])
+                        peaks, inten = peaks[keep], inten[keep]
+                    else:
+                        peaks = peaks[:max_peaks]
                 fname_name, fname_id = meta_from_filename(m)
                 name = meta.get('NAMES') or fname_name
                 rid = meta.get('RRUFFID') or fname_id
@@ -333,6 +366,8 @@ def build_library(datasets, base_url, out_path, cache_dir, refresh=False,
                 g = grp_root.create_group(gname)
                 g.create_dataset('x', data=x, compression='gzip', compression_opts=4)
                 g.create_dataset('y', data=y, compression='gzip', compression_opts=4)
+                if inten is not None and inten.size == peaks.size and peaks.size > 0:
+                    g.create_dataset('intensities', data=np.asarray(inten, dtype=np.float32))
                 g.attrs['name'] = name
                 g.attrs['rruff_id'] = rid
                 g.attrs['url'] = url

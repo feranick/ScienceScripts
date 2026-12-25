@@ -167,8 +167,10 @@ def fetch_entry_file(rid, ext, cfg):
     url = (ROD_JDX_URL if ext == "jdx" else ROD_CIF_URL).format(rid=rid)
     text = http_get(url, cfg)
     os.makedirs(cfg["cache"], exist_ok=True)
-    with open(path, "w", encoding="utf-8") as fh:
+    tmp_path = path + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as fh:
         fh.write(text)
+    os.replace(tmp_path, path)
     time.sleep(cfg["pause"])
     return text
 
@@ -204,10 +206,42 @@ def _split_list(s):
     return [t for t in re.split(r"[,\s]+", str(s)) if t]
 
 
-def _ids_from_text(text):
-    """Pulls 6-9 digit ROD ids out of an lst/csv/json payload, order-preserving."""
+def _ids_from_text(text, fmt="lst"):
+    """Pulls ROD ids out of an lst/csv/json payload, order-preserving.
+    Parses structured csv/json columns first so COD IDs or citations aren't
+    mistaken for ROD entry IDs."""
     seen, out = set(), []
-    for m in re.finditer(r"\b(\d{6,9})\b", text or ""):
+    if fmt == "json":
+        import json as _json
+        try:
+            data = _json.loads(text)
+            rows = data if isinstance(data, list) else (data or {}).get("results", [])
+            for row in rows or []:
+                if isinstance(row, dict):
+                    rid = str(row.get("file") or row.get("id") or row.get("rod_id") or "").strip()
+                    if re.fullmatch(r"\d{6,9}", rid) and rid not in seen:
+                        seen.add(rid); out.append(rid)
+            if out:
+                return out
+        except Exception:
+            pass
+    elif fmt == "csv":
+        import csv as _csv, io as _io
+        try:
+            rows = list(_csv.reader(_io.StringIO(text)))
+            if rows:
+                head = [h.strip().lower() for h in rows[0]]
+                idx = next((head.index(c) for c in ("file", "id", "rod_id") if c in head), 0)
+                for r in rows[1:]:
+                    if len(r) > idx:
+                        rid = r[idx].strip()
+                        if re.fullmatch(r"\d{6,9}", rid) and rid not in seen:
+                            seen.add(rid); out.append(rid)
+                if out:
+                    return out
+        except Exception:
+            pass
+    for m in re.finditer(r"^\s*(\d{6,9})\b", text or "", re.M):
         rid = m.group(1)
         if rid not in seen:
             seen.add(rid)
@@ -257,7 +291,7 @@ def discover_ids(args, cfg):
         except Exception as e:                      # noqa: BLE001
             print(f"  [warn] search format={fmt} failed: {e}")
             continue
-        ids = _ids_from_text(text)
+        ids = _ids_from_text(text, fmt=fmt)
         if ids:
             print(f"Search (format={fmt}) matched {len(ids)} entr(y/ies).")
             return ids
@@ -454,7 +488,7 @@ def parse_cif_tags(text):
     exact item names have changed over the project's life, so downstream we
     match on substrings rather than hardcoded names.
     """
-    tags, in_loop, pending = {}, False, None
+    tags, in_loop, loop_has_data, pending = {}, False, False, None
     lines = text.splitlines()
     i = 0
     while i < len(lines):
@@ -468,13 +502,30 @@ def parse_cif_tags(text):
 
         if low.startswith("loop_"):
             in_loop = True
+            loop_has_data = False
+            pending = None
+            continue
+        if low.startswith(("data_", "save_", "stop_", "global_")):
+            in_loop = False
+            loop_has_data = False
+            pending = None
             continue
         if in_loop:
-            # A loop ends at the next non-tag, non-data construct. Tags that
-            # start a new simple assignment (tag + value on one line) end it.
-            if line.startswith("_") and len(line.split(None, 1)) > 1:
-                in_loop = False
-            elif line.startswith("_") or not line.startswith("_"):
+            if line.startswith("_"):
+                # Tag with inline value, OR a new tag appearing AFTER loop data
+                # rows (e.g. `_publ_section_title` followed by `;multiline;`) ends
+                # the loop cleanly.
+                if len(line.split(None, 1)) > 1 or loop_has_data:
+                    in_loop = False
+                    loop_has_data = False
+                else:
+                    continue
+            else:
+                loop_has_data = True
+                if line.startswith(";"):
+                    while i < len(lines) and not lines[i].startswith(";"):
+                        i += 1
+                    i += 1
                 continue
 
         if line.startswith(";"):                     # multiline text field
@@ -746,8 +797,8 @@ def build_library(ids, args, cfg):
                 continue
 
             g = spectra.create_group(str(rid))
-            g.create_dataset("x", data=x.astype("float32"), compression="gzip")
-            g.create_dataset("y", data=y.astype("float32"), compression="gzip")
+            _ds(g, "x", x.astype("float32"))
+            _ds(g, "y", y.astype("float32"))
             _ds(g, "peaks", px.astype("float32"))
             _ds(g, "intensities", py.astype("float32"))
 
@@ -794,7 +845,7 @@ def build_library(ids, args, cfg):
             # Verify a sample against the file we just wrote, while the
             # group-per-entry original still exists to compare with.
             try:
-                flat_convert(args.out, verify=200)
+                flat_convert(args.out, verify=200, drop_curves=getattr(args, "drop_curves", False))
             except Exception as e:
                 print('  --flat skipped: %s' % e)
                 print('  The ordinary library was written and is usable.')
@@ -879,13 +930,19 @@ def parse_args(argv=None):
                    help="write the consolidated layout (one concatenated peaks "
                         "array plus an offset index): ~16x smaller than one "
                         "group per entry, and read by the apps from "
-                        "2026.07.28.1 onward")
+                        "2026.07.28.1 onward (requires --drop-curves)")
+    p.add_argument("--drop-curves", dest="drop_curves", action="store_true",
+                   help="with --flat: accept discarding the measured x/y curves")
     p.add_argument("--out", default="rod_raman_library.h5", help="output .h5 path")
     return p.parse_args(argv)
 
 
 def main(argv=None):
     args = parse_args(argv)
+    if args.flat and not args.drop_curves:
+        sys.exit("--flat discards measured x/y curves (turning overlays into "
+                 "Gaussian reconstructions). Re-run without --flat (recommended "
+                 "for ROD, ~24 MB) or pass --drop-curves to confirm.")
     if not _HAVE_SCIPY:
         print("Note: scipy not found; using the fallback peak finder. Band "
               "positions may differ slightly from the app's detector.")

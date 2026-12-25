@@ -25,7 +25,6 @@ Requires:  pip install numpy scipy h5py
 
 import os
 import re
-import io
 import sys
 import time
 import argparse
@@ -102,7 +101,12 @@ def parse_rruff_txt(text):
         except ValueError:
             continue
         xs.append(xv); ys.append(yv)
-    return np.array(xs, dtype=np.float32), np.array(ys, dtype=np.float32), meta
+    x = np.array(xs, dtype=np.float32)
+    y = np.array(ys, dtype=np.float32)
+    if x.size > 1:
+        order = np.argsort(x)
+        x, y = x[order], y[order]
+    return x, y, meta
 
 
 def meta_from_filename(fname):
@@ -163,8 +167,10 @@ def fetch_zip(dataset, cache_dir, refresh=False):
         try:
             print(f"  [download] {url}")
             blob = _http_get(url)
-            with open(dest, 'wb') as f:
+            tmp = dest + ".tmp"
+            with open(tmp, 'wb') as f:
                 f.write(blob)
+            os.replace(tmp, dest)
             print(f"            saved {len(blob)//1024} KB")
             return dest
         except Exception as e:
@@ -212,6 +218,8 @@ def build_library(datasets, out_path, cache_dir, refresh=False,
         h5.attrs['Version'] = LIBRARY_VERSION
         h5.attrs['Created'] = datetime.now(timezone.utc).isoformat()
         h5.attrs['Source'] = BASE_URLS[0]
+        h5.attrs['source'] = 'RRUFF'
+        h5.attrs['storage'] = 'curve+peaks'
         grp_root = h5.create_group('spectra')
 
         for ds in datasets:
@@ -267,7 +275,7 @@ def build_library(datasets, out_path, cache_dir, refresh=False,
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Build a consolidated RRUFF Raman .h5 library.")
+    ap = argparse.ArgumentParser(description="Build a consolidated RRUFF infrared (FTIR) .h5 library.")
     ap.add_argument("--out", default="rruff_ir_library.h5", help="Output .h5 path")
     ap.add_argument("--datasets", default="", help="Comma-separated set names (default: auto-discover / all)")
     ap.add_argument("--cache-dir", default="rruff_ir_cache", help="Where to cache downloaded zips")

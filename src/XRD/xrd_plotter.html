@@ -351,11 +351,16 @@
             }
             const datasetsCacheCopy = {};
             for (const key in persistentDatasets) {
-                datasetsCacheCopy[key] = {
-                    angles: [...persistentDatasets[key].angles],
-                    intensities: [...persistentDatasets[key].intensities],
-                    label: persistentDatasets[key].label
+                const src = persistentDatasets[key];
+                const copy = {
+                    angles: [...src.angles],
+                    intensities: [...src.intensities],
+                    label: src.label
                 };
+                if (src.rruffName !== undefined) copy.rruffName = src.rruffName;
+                if (src.rruffId !== undefined) copy.rruffId = src.rruffId;
+                if (src.rruffUrl !== undefined) copy.rruffUrl = src.rruffUrl;
+                datasetsCacheCopy[key] = copy;
             }
             const resultsTableCacheCopy = [];
             document.querySelectorAll("#results-matrix-sheet tbody tr").forEach(tr => {
@@ -415,7 +420,7 @@
         }
 
         function openSubtractionModal() {
-            const datasetKeys = Object.keys(persistentDatasets).filter(k => !k.startsWith("__fit_"));
+            const datasetKeys = Object.keys(persistentDatasets).filter(k => !k.startsWith("__fit_") && !k.startsWith("__ref_"));
             if (datasetKeys.length < 2) {
                 alert("You must have at least two scans loaded to execute subtraction.");
                 return;
@@ -550,7 +555,7 @@
 
         function removeSpecificDataset(key) {
             saveToHistory(); if (persistentDatasets[key]) { delete persistentDatasets[key]; }
-            Object.keys(persistentDatasets).forEach(k => { if (k.endsWith('_' + key)) { delete persistentDatasets[k]; } });
+            Object.keys(persistentDatasets).forEach(k => { if (k.startsWith("__fit_") && k.endsWith('_' + key)) { delete persistentDatasets[k]; } });
             if (Object.keys(persistentDatasets).filter(k => !k.startsWith("__fit_")).length === 0) {
                 document.querySelector("#results-matrix-sheet tbody").innerHTML = ""; document.getElementById('results-dashboard').style.display = "none"; peakGuessesX = [];
             }
@@ -578,7 +583,7 @@
         }
 
         function subtractBackgroundFromPlotted() {
-            const dataKeys = Object.keys(persistentDatasets).filter(k => !k.startsWith("__fit_")); if (dataKeys.length === 0) { alert("No active datasets loaded to execute baseline filters."); return; }
+            const dataKeys = Object.keys(persistentDatasets).filter(k => !k.startsWith("__fit_") && !k.startsWith("__ref_")); if (dataKeys.length === 0) { alert("No active datasets loaded to execute baseline filters."); return; }
             saveToHistory(); clearFittedModelsCache();
             dataKeys.forEach(key => {
                 const dataset = persistentDatasets[key]; const intensities = dataset.intensities; if (intensities.length < 3) return;
@@ -666,13 +671,17 @@
         function handleFileSelections(event) {
             const files = event.target.files; if (!files.length) return;
             let itemsProcessed = 0;
+            let historySaved = false;
             for (let i = 0; i < files.length; i++) {
                 const file = files[i]; if (persistentDatasets[file.name]) { itemsProcessed++; continue; }
                 const reader = new FileReader(); const extension = file.name.split('.').pop().toLowerCase();
                 reader.onload = function(e) {
                     try {
                         let parsedData; if (extension === 'csv') parsedData = parseCSV(e.target.result, file.name); else if (extension === 'xrdml') parsedData = parseXRDML(e.target.result, file.name);
-                        if (parsedData) { saveToHistory(); persistentDatasets[file.name] = parsedData; }
+                        if (parsedData) {
+                            if (!historySaved) { saveToHistory(); historySaved = true; }
+                            persistentDatasets[file.name] = parsedData;
+                        }
                     } catch (err) { alert(`Parsing structural error: ${file.name}\nReason: ${err.message}`); }
                     itemsProcessed++; if (itemsProcessed === files.length) { refreshCheckboxTargetsPanel(); updateChartCanvas(); event.target.value = ''; }
                 };
@@ -937,7 +946,7 @@
                     let windowSize = parseFloat(document.getElementById('norm-span-input').value);
                     if (isNaN(windowSize) || windowSize <= 0) { windowSize = 0.3; document.getElementById('norm-span-input').value = "0.3"; }
                     
-                    const datasetKeys = Object.keys(persistentDatasets).filter(k => !k.startsWith("__fit_"));
+                    const datasetKeys = Object.keys(persistentDatasets).filter(k => !k.startsWith("__fit_") && !k.startsWith("__ref_"));
                     let willNormalize = false;
                     datasetKeys.forEach(key => {
                         const dataset = persistentDatasets[key]; let globalMax = -Infinity; let localPeakMax = -Infinity;
@@ -994,7 +1003,7 @@
                 for (let i = 0; i < dataset.angles.length; i++) {
                     const currentAngle = dataset.angles[i]; if (currentAngle >= xmin && currentAngle <= xmax) { newAngles.push(currentAngle); newIntensities.push(dataset.intensities[i]); }
                 }
-                dataset.angles = newAngles; dataset.intensities = newIntensities;
+                if (newAngles.length > 0) { dataset.angles = newAngles; dataset.intensities = newIntensities; }
             });
             refreshCheckboxTargetsPanel(); updateChartCanvas(); Plotly.relayout('chart-container', { 'xaxis.autorange': true, 'yaxis.autorange': true });
         }
@@ -1398,10 +1407,12 @@
         function peakIdSpectrumPeaks(key) {
             const d = persistentDatasets[key];
             if (!d || !d.angles || d.angles.length < 5) return [];
+            const n = d.angles.length;
+            const x0 = d.angles[0], xN = d.angles[n - 1], y0 = d.intensities[0], yN = d.intensities[n - 1];
             const c = peakIdPeakCache[key];
-            if (c && c.n === d.angles.length && c.y0 === d.intensities[0]) return c.peaks;
+            if (c && c.n === n && c.x0 === x0 && c.xN === xN && c.y0 === y0 && c.yN === yN) return c.peaks;
             const peaks = detectReferencePeaks(d.angles, d.intensities, 80, 0.02);
-            peakIdPeakCache[key] = { n: d.angles.length, y0: d.intensities[0], peaks };
+            peakIdPeakCache[key] = { n, x0, xN, y0, yN, peaks };
             return peaks;
         }
 
@@ -1643,7 +1654,7 @@
         function attrToString(a) {
             let v = _attrRaw(a); if (v == null) return "";
             if (Array.isArray(v)) v = v[0];
-            if (v instanceof Uint8Array) return new TextDecoder("latin1").decode(v).replace(/\0+$/, "").trim();
+            if (v instanceof Uint8Array) return new TextDecoder("utf-8").decode(v).replace(/\0+$/, "").trim();
             return String(v).replace(/\0+$/, "").trim();
         }
         function attrToArray(a) { const v = _attrRaw(a); if (v == null) return []; if (ArrayBuffer.isView(v)) return v; if (Array.isArray(v)) return v; return [v]; }
@@ -1683,20 +1694,27 @@
                     const sp = f.get("spectra");
                     if (!sp) throw new Error("Not a RRUFF powder library (no 'spectra' group).");
                     const names = sp.keys();
+                    const f32 = v => (v == null ? new Float32Array(0)
+                                                : (v instanceof Float32Array ? v : Float32Array.from(v)));
                     const rruffStep = Math.max(1, Math.floor(names.length / 50));  // ~50 progress ticks
                     for (let idx = 0; idx < names.length; idx++) {
-                        const g = f.get("spectra/" + names[idx]);
-                        if (!g || !g.attrs) continue;
-                        const xds = f.get("spectra/" + names[idx] + "/x");
-                        const yds = f.get("spectra/" + names[idx] + "/y");
-                        out.push({
-                            name: attrToString(g.attrs["name"]) || names[idx],
-                            id: attrToString(g.attrs["rruff_id"]),
-                            url: attrToString(g.attrs["url"]),
-                            peaks: Array.from(attrToArray(g.attrs["peaks"])),
-                            x: xds ? Array.from(xds.value) : [],
-                            y: yds ? Array.from(yds.value) : []
-                        });
+                        try {
+                            const g = f.get("spectra/" + names[idx]);
+                            if (!g || !g.attrs) continue;
+                            const xds = f.get("spectra/" + names[idx] + "/x");
+                            const yds = f.get("spectra/" + names[idx] + "/y");
+                            const pkds = f.get("spectra/" + names[idx] + "/peaks");
+                            const inds = f.get("spectra/" + names[idx] + "/intensities");
+                            out.push({
+                                name: attrToString(g.attrs["name"]) || names[idx],
+                                id: attrToString(g.attrs["rruff_id"]),
+                                url: attrToString(g.attrs["url"]),
+                                peaks: f32(pkds ? pkds.value : attrToArray(g.attrs["peaks"])),
+                                intensities: f32(inds ? inds.value : attrToArray(g.attrs["intensities"])),
+                                x: xds ? f32(xds.value) : new Float32Array(0),
+                                y: yds ? f32(yds.value) : new Float32Array(0)
+                            });
+                        } catch (e) { continue; }
                         if (idx % rruffStep === 0) { showInitBanner(`⏳ Initializing RRUFF library… (${idx}/${names.length})`, idx / names.length); await new Promise(r => setTimeout(r, 0)); }
                     }
                 } finally {
@@ -1750,6 +1768,7 @@
             } catch (e) { /* nothing cached, or storage unavailable */ }
             rruffLibrary = [];
             codLibraries.length = 0;
+            dbDisabled.clear();
             try { refreshCodLibsPanel(); } catch (e) {}
             try { updateCodPanelState(); } catch (e) {}
             updateRruffPanelState();
@@ -1788,7 +1807,8 @@
         async function recordToParsed(rec) {
             let x, y;
             if (rec.x && rec.x.length) { x = rec.x.slice(); y = rec.y.slice(); }
-            else { const p = parseRruffPowder(await rec.file.text()); x = p.angles; y = p.intensities; }
+            else if (rec.file) { const p = parseRruffPowder(await rec.file.text()); x = p.angles; y = p.intensities; }
+            else { const xy = codEntryXY(rec); x = xy.x.slice(); y = xy.y.slice(); }
             return { angles: x, intensities: y, label: `RRUFF: ${rec.name}${rec.id ? ' (' + rec.id + ')' : ''}`,
                      rruffName: rec.name, rruffId: rec.id, rruffUrl: rec.url };
         }
@@ -2082,48 +2102,56 @@
                 try {
                     f = new h5.File(fsName, "r");
                     const sp = f.get("spectra");
+                    const rawSrc = attrToString(f.attrs && f.attrs["source"]);
+                    const fmtHint = (attrToString(f.attrs && f.attrs["Format"]) + " " + attrToString(f.attrs && f.attrs["Source"])).toLowerCase();
+                    const fileSource = rawSrc || (fmtHint.includes("rruff") ? "RRUFF" : "COD");
                     if (!sp) {
                         // A flat-schema library has no /spectra group at all: the
                         // reflections live in one concatenated array with an offset
                         // index. 16x smaller, so this is the normal case for the
                         // large COD sets.
-                        const flat = flatEntries(
-                            f, attrToString(f.attrs && f.attrs["source"]) || "COD",
-                            typeof codUrl === "function" ? codUrl : null);
+                        const flatUrlFn = fileSource === "RRUFF"
+                            ? (id => rruffUrl("", id))
+                            : (typeof codUrl === "function" ? codUrl : null);
+                        const flat = flatEntries(f, fileSource, flatUrlFn);
                         if (!flat) throw new Error("Not a COD powder library (no 'spectra' group).");
                         out = flat;
                     }
-                    const fileSource = attrToString(f.attrs && f.attrs["source"]) || "COD";
                     const names = sp ? sp.keys() : [];   // flat schema: no groups to walk
+                    const f32 = v => (v == null ? new Float32Array(0)
+                                                : (v instanceof Float32Array ? v : Float32Array.from(v)));
                     const codStep = Math.max(1, Math.floor(names.length / 50));  // ~50 progress ticks
                     for (let idx = 0; idx < names.length; idx++) {
-                        const g = f.get("spectra/" + names[idx]);
-                        if (!g || !g.attrs) continue;
-                        const xds = f.get("spectra/" + names[idx] + "/x");
-                        const yds = f.get("spectra/" + names[idx] + "/y");
-                        const pkds = f.get("spectra/" + names[idx] + "/peaks");          // dataset (new) …
-                        const inds = f.get("spectra/" + names[idx] + "/intensities");
-                        const codId = attrToString(g.attrs["cod_id"]) || names[idx];
-                        // Float32Array rather than Array: a quarter of the memory
-                        // and no boxing. codEntryXY and peakMatchScore both index
-                        // numerically, so a typed array is a drop-in here.
-                        const f32 = v => (v == null ? new Float32Array(0)
-                                                    : (v instanceof Float32Array ? v : Float32Array.from(v)));
-                        out.push({
-                            name: attrToString(g.attrs["name"]) || names[idx],
-                            id: codId,
-                            // Without this the unified panel had no source to show
-                            // and fell back to the generic "Library" label.
-                            source: attrToString(g.attrs["source"]) || fileSource,
-                            formula: attrToString(g.attrs["formula"]),
-                            url: attrToString(g.attrs["url"]) || codUrl(codId),
-                            peaks: f32(pkds ? pkds.value : attrToArray(g.attrs["peaks"])),
-                            intensities: f32(inds ? inds.value : attrToArray(g.attrs["intensities"])),
-                            // Stored curves are dropped for large libraries; the
-                            // profile is rebuilt from peaks+intensities on overlay.
-                            x: (keepCurves && xds) ? f32(xds.value) : new Float32Array(0),
-                            y: (keepCurves && yds) ? f32(yds.value) : new Float32Array(0)
-                        });
+                        try {
+                            const g = f.get("spectra/" + names[idx]);
+                            if (!g || !g.attrs) continue;
+                            const xds = f.get("spectra/" + names[idx] + "/x");
+                            const yds = f.get("spectra/" + names[idx] + "/y");
+                            const pkds = f.get("spectra/" + names[idx] + "/peaks");          // dataset (new) …
+                            const inds = f.get("spectra/" + names[idx] + "/intensities");
+                            const entrySource = attrToString(g.attrs["source"]) || fileSource;
+                            const entryName = attrToString(g.attrs["name"]) || names[idx];
+                            const codId = attrToString(g.attrs["cod_id"]) || attrToString(g.attrs["rruff_id"]) || names[idx];
+                            const fallbackUrl = entrySource === "RRUFF" ? rruffUrl(entryName, codId) : codUrl(codId);
+                            // Float32Array rather than Array: a quarter of the memory
+                            // and no boxing. codEntryXY and peakMatchScore both index
+                            // numerically, so a typed array is a drop-in here.
+                            out.push({
+                                name: entryName,
+                                id: codId,
+                                // Without this the unified panel had no source to show
+                                // and fell back to the generic "Library" label.
+                                source: entrySource,
+                                formula: attrToString(g.attrs["formula"]),
+                                url: attrToString(g.attrs["url"]) || fallbackUrl,
+                                peaks: f32(pkds ? pkds.value : attrToArray(g.attrs["peaks"])),
+                                intensities: f32(inds ? inds.value : attrToArray(g.attrs["intensities"])),
+                                // Stored curves are dropped for large libraries; the
+                                // profile is rebuilt from peaks+intensities on overlay.
+                                x: (keepCurves && xds) ? f32(xds.value) : new Float32Array(0),
+                                y: (keepCurves && yds) ? f32(yds.value) : new Float32Array(0)
+                            });
+                        } catch (e) { continue; }
                         if (idx % codStep === 0) { showInitBanner(`⏳ Initializing COD library… (${idx}/${names.length})`, idx / names.length); await new Promise(r => setTimeout(r, 0)); }
                     }
                 } finally {
@@ -2194,6 +2222,7 @@
         }
         function removeCodLibrary(idx) {
             const lib = codLibraries[idx]; if (!lib) return;
+            dbDisabled.delete('lib:' + lib.key);
             idbClearKey(lib.key).catch(() => {});
             codLibraries.splice(idx, 1);
             codSaveIndex(); refreshCodLibsPanel(); updateCodPanelState();
@@ -2351,7 +2380,7 @@
                 }, 120000);
                 if (!res.ok || !isHdf5(res.buffer)) throw new Error("not an HDF5 library");
                 const entries = await codIngestBytes(res.buffer);
-                const key = "rod_lib_server_" + o.name;
+                const key = "cod_lib_server_" + o.name;
                 codLibraries.push({ name: o.label || o.name, file: o.name, key, entries, active: true });
                 if (res.buffer.byteLength <= COD_IDB_MAX_BYTES) {
                         try { await idbSaveKey(key, res.buffer); } catch (e) {}
@@ -2429,9 +2458,11 @@
                             const buf = await idbLoadKey(meta.key);
                             if (!buf) continue;
                             const entries = await codIngestBytes(buf);
+                            const isActive = meta.active !== false;
+                            if (!isActive) dbDisabled.add('lib:' + meta.key);
                             codLibraries.push({ name: meta.name, file: meta.file || null,
                                                   key: meta.key, entries,
-                                                  active: meta.active !== false });
+                                                  active: isActive });
                         } catch (e) {}
                     }
                     refreshCodLibsPanel(); updateCodPanelState();
@@ -2517,7 +2548,7 @@
                            count: rruffLibrary.length, entries: rruffLibrary });
             codLibraries.forEach((lib, i) => {
                 const src = (lib.entries[0] && lib.entries[0].source) || 'Library';
-                out.push({ key: 'lib-' + i, label: `${src} — ${lib.name}`, kind: 'lib',
+                out.push({ key: 'lib:' + lib.key, label: `${src} — ${lib.name}`, kind: 'lib',
                            count: lib.entries.length, entries: lib.entries, libIndex: i });
             });
             return out;

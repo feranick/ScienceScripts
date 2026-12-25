@@ -48,7 +48,8 @@ except ImportError:
 # GLOBAL CONFIGURATIONS & CONSTANTS
 # ==========================================
 VERSION_TAG = "v2026.07.29.2"
-KEY_FILE_NAME = "mp_api_key.txt"
+KEY_FILE_NAME = os.path.join(os.path.expanduser("~"), ".xrd_plotter_mp_api_key.txt")
+_LEGACY_KEY_FILE = "mp_api_key.txt"
 
 # RRUFF powder reference library (patterns calculated for Cu radiation, i.e. the
 # same CuKa convention used for Materials Project simulated patterns).
@@ -273,7 +274,7 @@ def flat_is_flat(f):
         return True
     schema = f.attrs.get('schema', '')
     if isinstance(schema, bytes):
-        schema = schema.decode('latin1')
+        schema = schema.decode('utf-8', errors='replace')
     return str(schema) == 'flat'
 
 def flat_string_col(f, name, count, decode):
@@ -517,7 +518,7 @@ def rruff_url(name, rid, stored_url=None):
     return None
 
 
-def entry_readable(grp, names=('peaks',)):
+def entry_readable(grp, names=('peaks', 'intensities')):
     """True when the named datasets in this group can actually be read.
 
     A single corrupt entry used to make an entire library unloadable: HDF5 says
@@ -533,8 +534,8 @@ def entry_readable(grp, names=('peaks',)):
         if nm not in grp:
             continue
         try:
-            grp[nm][:1]
-        except (OSError, ValueError, KeyError):
+            grp[nm][:]
+        except (OSError, ValueError, KeyError, TypeError):
             return False
     return True
 
@@ -561,7 +562,7 @@ def sniff_library_kind(path):
                 return None
             fmt = f.attrs.get('Format', f.attrs.get('format', ''))
             if isinstance(fmt, bytes):
-                fmt = fmt.decode('latin1')
+                fmt = fmt.decode('utf-8', errors='replace')
             if 'rruff' in str(fmt).lower():
                 return 'rruff'
             for nm in list(f['spectra'].keys())[:8]:
@@ -577,35 +578,50 @@ def sniff_library_kind(path):
 
 def load_rruff_powder_h5_library(path):
     """Reads a consolidated RRUFF powder library .h5 (from build_rruff_powder_library.py).
-    Returns {'path', 'entries': [{group, name, id, url, peaks(np.array)}]}."""
-    _damaged_entries = 0
+    Returns {'path', 'entries': [{group, name, id, url, peaks(np.array), intensities(np.array)}]}."""
+    damaged_entries = 0
     if not H5_AVAILABLE:
         raise ImportError("Reading .h5 libraries requires 'h5py' (pip install h5py).")
     entries = []
+    def dec(v):
+        return v.decode('utf-8', errors='replace') if isinstance(v, bytes) else str(v)
     with h5py.File(path, 'r') as f:
         if 'spectra' not in f:
             raise ValueError("Not a RRUFF powder library ('spectra' group missing).")
         sp = f['spectra']
         for gname in sp:
-            a = sp[gname].attrs
-            # Skip an entry whose data cannot be decompressed rather than
-            # losing the whole library to it (see entry_readable).
-            if not entry_readable(a):
-                _damaged_entries += 1
+            grp = sp[gname]
+            if not entry_readable(grp):
+                damaged_entries += 1
                 continue
-            def dec(v):
-                return v.decode('latin1') if isinstance(v, bytes) else str(v)
-            peaks = np.asarray(a['peaks'], dtype=float) if 'peaks' in a else np.array([])
+            a = grp.attrs
+            try:
+                if 'peaks' in grp:
+                    peaks = np.asarray(grp['peaks'][:], dtype=float)
+                elif 'peaks' in a:
+                    peaks = np.asarray(a['peaks'], dtype=float)
+                else:
+                    peaks = np.array([])
+                if 'intensities' in grp:
+                    inten = np.asarray(grp['intensities'][:], dtype=float)
+                elif 'intensities' in a:
+                    inten = np.asarray(a['intensities'], dtype=float)
+                else:
+                    inten = np.array([])
+            except (OSError, ValueError, KeyError):
+                damaged_entries += 1
+                continue
             entries.append({
                 'group': gname,
                 'name': dec(a.get('name', gname)),
                 'id': dec(a.get('rruff_id', '')),
                 'url': dec(a.get('url', '')),
                 'peaks': peaks,
+                'intensities': inten,
             })
     if not entries:
         raise ValueError("Library contains no patterns.")
-    return {'path': path, 'entries': entries}
+    return {'path': path, 'entries': entries, 'damaged': damaged_entries}
 
 
 # ==========================================
@@ -635,58 +651,51 @@ def cod_url(cod_id):
 def load_cod_powder_h5_library(path):
     """Read a COD powder .h5 built by build_cod_powder_library.py.
     Returns {'path', 'entries': [{group, name, id(cod), url, peaks, formula, sg}]}."""
-    _damaged_entries = 0
+    damaged_entries = 0
     if not H5_AVAILABLE:
         raise ImportError("Reading .h5 libraries requires 'h5py' (pip install h5py).")
     entries = []
+    def dec(v):
+        return v.decode('utf-8', errors='replace') if isinstance(v, bytes) else str(v)
     with h5py.File(path, 'r') as f:
         if 'spectra' not in f:
             # A flat-schema library has no /spectra group: the reflections
             # live in one concatenated array with an offset index, which is
             # ~16x smaller for a peaks-only set. Detected, not configured.
             if flat_is_flat(f):
-                def _dec_any(v):
-                    return v.decode('latin1') if isinstance(v, bytes) else str(v)
-                _fs = _dec_any(f.attrs.get('source', '')) or 'COD'
-                entries = flat_entries(f, _fs, _dec_any, cod_url)
+                _fs = dec(f.attrs.get('source', '')) or 'COD'
+                entries = flat_entries(f, _fs, dec, cod_url)
                 if not entries:
                     raise ValueError("Flat library contains no patterns.")
-                return {'path': path, 'source': _fs, 'entries': entries}
+                return {'path': path, 'source': _fs, 'entries': entries, 'damaged': 0}
             raise ValueError("Not a COD powder library ('spectra' group missing).")
         sp = f['spectra']
-
-        def dec(v):
-            return v.decode('latin1') if isinstance(v, bytes) else str(v)
 
         # File-level source, so the unified panel can label the library properly
         # instead of falling back to the generic "Library".
         file_source = dec(f.attrs.get('source', '')) or 'COD'
 
-        has_curve = False
         for gname in sp:
             grp = sp[gname]
-            # Skip an entry whose data cannot be decompressed rather than
-            # losing the whole library to it (see entry_readable).
-            if not entry_readable(grp):
-                _damaged_entries += 1
-                continue
             a = grp.attrs
             # peaks/intensities may be datasets (new) or attributes (older files)
-            if 'peaks' in grp:
-                peaks = np.asarray(grp['peaks'][:], dtype=float)
-            elif 'peaks' in a:
-                peaks = np.asarray(a['peaks'], dtype=float)
-            else:
-                peaks = np.array([])
-            if 'intensities' in grp:
-                inten = np.asarray(grp['intensities'][:], dtype=float)
-            elif 'intensities' in a:
-                inten = np.asarray(a['intensities'], dtype=float)
-            else:
-                inten = np.array([])
+            try:
+                if 'peaks' in grp:
+                    peaks = np.asarray(grp['peaks'][:], dtype=float)
+                elif 'peaks' in a:
+                    peaks = np.asarray(a['peaks'], dtype=float)
+                else:
+                    peaks = np.array([])
+                if 'intensities' in grp:
+                    inten = np.asarray(grp['intensities'][:], dtype=float)
+                elif 'intensities' in a:
+                    inten = np.asarray(a['intensities'], dtype=float)
+                else:
+                    inten = np.array([])
+            except (OSError, ValueError, KeyError):
+                damaged_entries += 1
+                continue
             cod_id = dec(a.get('cod_id', gname))
-            if 'x' in grp and 'y' in grp:
-                has_curve = True
             entries.append({
                 'group': gname,
                 'name': dec(a.get('name', gname)),
@@ -702,7 +711,7 @@ def load_cod_powder_h5_library(path):
             })
     if not entries:
         raise ValueError("Library contains no patterns.")
-    return {'path': path, 'entries': entries}
+    return {'path': path, 'entries': entries, 'damaged': damaged_entries}
 
 
 def cod_fetch_cif(cod_id, timeout=30, retries=3, ua=COD_UA):
@@ -927,7 +936,8 @@ class XRDPlotterGUI:
         self.cod_db3_path = None       # loaded Profex db3 search index
         self.cod_source = None         # 'h5' (libraries) or 'db3' (online) — active mode
         self.cod_search_hits = []
-        self.cod_cfg_path = "cod_libraries.json"   # remembers libraries across launches
+        self.cod_cfg_path = os.path.join(os.path.expanduser("~"), ".xrd_plotter_cod_libraries.json")
+        self._legacy_cod_cfg_path = "cod_libraries.json"
         self.guess_lines_artists = []
         self.fitted_curves_artists = []
         self.target_checkbox_vars = {} 
@@ -1278,15 +1288,16 @@ class XRDPlotterGUI:
             self.btn_undo.config(state="disabled")
 
     def load_api_key_on_launch(self):
-        if os.path.exists(KEY_FILE_NAME):
-            try:
-                with open(KEY_FILE_NAME, "r", encoding="utf-8") as f:
-                    cached_key = f.read().strip()
-                    if cached_key:
-                        self.ent_api_key.insert(0, cached_key)
-                        return
-            except Exception:
-                pass
+        for candidate in (KEY_FILE_NAME, _LEGACY_KEY_FILE):
+            if os.path.exists(candidate):
+                try:
+                    with open(candidate, "r", encoding="utf-8") as f:
+                        cached_key = f.read().strip()
+                        if cached_key:
+                            self.ent_api_key.insert(0, cached_key)
+                            return
+                except Exception:
+                    pass
         if os.environ.get("MP_API_KEY"):
             self.ent_api_key.insert(0, os.environ.get("MP_API_KEY"))
 
@@ -1350,7 +1361,7 @@ class XRDPlotterGUI:
             del self.active_datasets[key_to_remove]
             
         for k in list(self.active_datasets.keys()):
-            if k.endswith(f"_{key_to_remove}"):
+            if k.startswith("__fit_") and k.endswith(f"_{key_to_remove}"):
                 del self.active_datasets[k]
                 
         self.replot_and_refresh_canvas()
@@ -1410,7 +1421,8 @@ class XRDPlotterGUI:
                     self.ent_norm_span.delete(0, tk.END)
                     self.ent_norm_span.insert(0, "0.3")
                 
-                data_keys = [k for k in self.active_datasets.keys() if not k.startswith("__fit_")]
+                data_keys = [k for k in self.active_datasets.keys()
+                             if not k.startswith("__fit_") and not k.startswith("__ref_")]
                 
                 will_normalize = False
                 for key in data_keys:
@@ -1462,7 +1474,8 @@ class XRDPlotterGUI:
         if not self.active_datasets:
             messagebox.showwarning("No Data", "No active profiles found to apply background corrections.")
             return
-        data_keys = [k for k in self.active_datasets.keys() if not k.startswith("__fit_")]
+        data_keys = [k for k in self.active_datasets.keys()
+                     if not k.startswith("__fit_") and not k.startswith("__ref_")]
         if not data_keys: return
         self.save_to_history() 
         self.clear_fitted_artists()
@@ -1558,17 +1571,18 @@ class XRDPlotterGUI:
             self.ent_smooth_win.delete(0, tk.END)
             self.ent_smooth_win.insert(0, "11")
             
+        data_keys = [k for k in self.active_datasets.keys()
+                     if not k.startswith("__fit_") and not k.startswith("__ref_")
+                     and len(self.active_datasets[k]['intensities']) > window]
+        if not data_keys:
+            return
         self.save_to_history()
         self.clear_fitted_artists()
-        
-        data_keys = [k for k in self.active_datasets.keys() if not k.startswith("__fit_") and not k.startswith("__ref_")]
         smoothed_count = 0
-        
         for key in data_keys:
             y = self.active_datasets[key]['intensities']
-            if len(y) > window:
-                self.active_datasets[key]['intensities'] = savgol_filter(y, window, polyorder=2)
-                smoothed_count += 1
+            self.active_datasets[key]['intensities'] = savgol_filter(y, window, polyorder=2)
+            smoothed_count += 1
                 
         if smoothed_count > 0:
             self.replot_and_refresh_canvas()
@@ -1858,30 +1872,29 @@ class XRDPlotterGUI:
         )
         if not files: return
         
-        self.save_to_history() 
         loaded_count = 0; error_logs = []
-        
+        pending = []
         for file_path in files:
             if file_path in self.active_datasets: continue
             try:
                 angles, intensities, label = load_xrd_data(file_path)
-                self.ax.plot(angles, intensities, label=label, linewidth=1.2)
-                self.active_datasets[file_path] = {'angles': angles, 'intensities': intensities, 'label': label}
-                loaded_count += 1
+                pending.append((file_path, angles, intensities, label))
             except Exception as e:
                 error_logs.append(f"{os.path.basename(file_path)}: {str(e)}")
-                
+        if pending:
+            self.save_to_history()
+            for file_path, angles, intensities, label in pending:
+                self.active_datasets[file_path] = {'angles': angles, 'intensities': intensities, 'label': label}
+                loaded_count += 1
         if loaded_count > 0:
-            self.ax.legend(loc="upper right", frameon=True, fontsize=9)
-            self.refresh_checkbox_targets_panel()
-            self.canvas.draw()
+            self.replot_and_refresh_canvas()
             raw_keys = [k for k in self.active_datasets.keys() if not k.startswith("__fit_")]
             self.status_var.set(f"Active profiles loaded: {len(raw_keys)}")
         if error_logs: messagebox.showwarning("Import Errors", "\n".join(error_logs))
 
     def crop_to_current_view(self):
         if not self.active_datasets: return
-        xmin, xmax = self.ax.get_xlim()
+        xmin, xmax = sorted(self.ax.get_xlim())
         self.save_to_history() 
         self.clear_fitted_artists()
 
@@ -1891,8 +1904,9 @@ class XRDPlotterGUI:
                 continue
             ang, intset = data['angles'], data['intensities']
             mask = (ang >= xmin) & (ang <= xmax)
-            data['angles'] = ang[mask]
-            data['intensities'] = intset[mask]
+            if np.any(mask):
+                data['angles'] = ang[mask]
+                data['intensities'] = intset[mask]
 
         self.replot_and_refresh_canvas()
 
@@ -1961,10 +1975,13 @@ class XRDPlotterGUI:
         return x, y, label
 
     def _rruff_add_reference(self, x, y, label, key, name=None, rid=None, url=None):
-        data_keys = [k for k in self.active_datasets.keys() if not k.startswith("__fit_") and not k.startswith("__ref_")]
-        if data_keys and np.max(y) > 0:
+        data_keys = [k for k in self.active_datasets.keys()
+                     if not k.startswith("__fit_") and not k.startswith("__ref_")
+                     and len(self.active_datasets[k]['intensities']) > 0]
+        if data_keys and len(y) > 0 and np.max(y) > 0:
             max_scale = max(np.max(self.active_datasets[k]['intensities']) for k in data_keys)
-            y = (y / np.max(y)) * max_scale
+            if max_scale > 0:
+                y = (y / np.max(y)) * max_scale
         self.active_datasets[key] = {'angles': x, 'intensities': y, 'label': label,
                                      'rruff_name': name, 'rruff_id': rid, 'rruff_url': url}
 
@@ -2231,7 +2248,7 @@ class XRDPlotterGUI:
         y = np.asarray(d['intensities'], dtype=float)
         if x.size < 5:
             return []
-        stamp = (int(x.size), float(y[0]), float(y[-1]))
+        stamp = (int(x.size), float(x[0]), float(x[-1]), float(y[0]), float(y[-1]))
         hit = self._peakid_peak_cache.get(key)
         if hit is not None and hit[0] == stamp:
             return hit[1]
@@ -2357,7 +2374,8 @@ class XRDPlotterGUI:
                         'entries': self.rruff_lib['entries']})
         for i, lib in enumerate(self.cod_libs):
             src = (lib['entries'][0].get('source') if lib['entries'] else '') or 'Library'
-            out.append({'key': f'lib-{i}', 'label': f"{src} — {lib['name']}", 'kind': 'lib',
+            lib_key = 'lib:' + os.path.abspath(lib['path'])
+            out.append({'key': lib_key, 'label': f"{src} — {lib['name']}", 'kind': 'lib',
                         'count': len(lib['entries']), 'entries': lib['entries'], 'lib_index': i})
         if self.cod_db3_path:
             out.append({'key': 'cod-db3', 'label': f"COD db3 — {os.path.basename(self.cod_db3_path)}",
@@ -2919,6 +2937,11 @@ class XRDPlotterGUI:
         self.cod_libs.append({'name': os.path.basename(path), 'path': path,
                               'entries': lib['entries'], 'active': bool(active),
                               'var': tk.BooleanVar(value=bool(active))})
+        lib_key = 'lib:' + os.path.abspath(path)
+        if not active:
+            self.db_disabled.add(lib_key)
+        else:
+            self.db_disabled.discard(lib_key)
         self.cod_source = 'h5'
         if persist:
             self._cod_save_config()
@@ -2928,7 +2951,8 @@ class XRDPlotterGUI:
 
     def _cod_remove_library(self, idx):
         if 0 <= idx < len(self.cod_libs):
-            del self.cod_libs[idx]
+            removed = self.cod_libs.pop(idx)
+            self.db_disabled.discard('lib:' + os.path.abspath(removed['path']))
             self._cod_save_config()
             self._cod_refresh_libs_panel()
             self._cod_update_lib_status()
@@ -2957,10 +2981,11 @@ class XRDPlotterGUI:
 
     def _cod_load_config(self):
         """On launch, re-load remembered libraries (skipping any now-missing files)."""
-        if not os.path.exists(self.cod_cfg_path):
+        cfg = self.cod_cfg_path if os.path.exists(self.cod_cfg_path) else self._legacy_cod_cfg_path
+        if not os.path.exists(cfg):
             return
         try:
-            with open(self.cod_cfg_path, "r", encoding="utf-8") as fh:
+            with open(cfg, "r", encoding="utf-8") as fh:
                 saved = json.load(fh)
         except Exception:
             return

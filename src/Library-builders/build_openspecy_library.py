@@ -178,13 +178,25 @@ def download_rds(lib_type, cache_dir, use_aws=True, offline=False, ua=DEFAULT_UA
     url = urls[lib_type]
     print(f"Downloading {lib_type} library from {url} ...")
     req = urllib.request.Request(url, headers={"User-Agent": ua})
-    with urllib.request.urlopen(req, timeout=timeout) as resp, open(path, "wb") as fh:
-        while True:
-            chunk = resp.read(1 << 20)
-            if not chunk:
-                break
-            fh.write(chunk)
-            print(f"\r  {os.path.getsize(path)/1e6:7.1f} MB", end="", flush=True)
+    tmp_path = path + ".tmp"
+    received = 0
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp, open(tmp_path, "wb") as fh:
+            while True:
+                chunk = resp.read(1 << 20)
+                if not chunk:
+                    break
+                fh.write(chunk)
+                received += len(chunk)
+                print(f"\r  {received/1e6:7.1f} MB", end="", flush=True)
+        os.replace(tmp_path, path)
+    except BaseException:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
     print()
     return path
 
@@ -460,7 +472,7 @@ def build(wav, spectra, meta_rows, args):
         grp = h5.create_group("spectra")
 
         for n, col in enumerate(names, 1):
-            row = meta_by_id.get(col) or (meta_rows[n - 1] if n - 1 < len(meta_rows) else {})
+            row = meta_by_id[col] if col in meta_by_id else (meta_rows[n - 1] if n - 1 < len(meta_rows) else {})
             stype = _pick(row, TYPE_COLUMNS).lower()
 
             # Open Specy tags technique as 'raman' / 'ftir' (occasionally 'ir').
@@ -554,7 +566,13 @@ def build(wav, spectra, meta_rows, args):
             before = os.path.getsize(args.out)
             # Verify a sample against the file we just wrote, while the
             # group-per-entry original still exists to compare with.
-            flat_convert(args.out, verify=200)
+            try:
+                flat_convert(args.out, verify=200,
+                             drop_curves=getattr(args, "drop_curves", False))
+            except Exception as e:
+                print('  --flat skipped: %s' % e)
+                print('  The ordinary library was written and is usable.')
+                return kept
             after = os.path.getsize(args.out)
             print("  --flat: %.1f MB -> %.1f MB (%.1fx smaller)"
                   % (before / 1e6, after / 1e6, before / max(1, after)))
@@ -623,18 +641,28 @@ def parse_args(argv=None):
                    help="write the consolidated layout (one concatenated peaks "
                         "array plus an offset index): ~16x smaller than one "
                         "group per entry, and read by the apps from "
-                        "2026.07.28.1 onward")
-    p.add_argument("--out", default="openspecy_raman.h5", help="output .h5 path")
+                        "2026.07.28.1 onward (requires --drop-curves)")
+    p.add_argument("--drop-curves", dest="drop_curves", action="store_true",
+                   help="with --flat: accept discarding the measured x/y curves")
+    p.add_argument("--out", default=None,
+                   help="output .h5 path (default: openspecy_<only>.h5)")
     return p.parse_args(argv)
 
 
 def main(argv=None):
     args = parse_args(argv)
+    want = "both" if getattr(args, "include_ftir", False) else getattr(args, "only", "raman")
+    if args.out is None:
+        args.out = {"raman": "openspecy_raman.h5", "ftir": "openspecy_ftir.h5",
+                    "both": "openspecy_all.h5"}[want]
+    if args.flat and not args.drop_curves:
+        sys.exit("--flat discards measured x/y curves (turning overlays into "
+                 "Gaussian reconstructions). Re-run without --flat, or pass "
+                 "--drop-curves to confirm.")
 
     if args.from_csv:
         wav, spectra, meta = load_from_csv(args.from_csv, args.metadata_csv)
     else:
-        want = "both" if getattr(args, "include_ftir", False) else getattr(args, "only", "raman")
         path = download_rds(args.type, args.cache, use_aws=not args.osf,
                             offline=args.offline)
         print("Decoding .rds ...")

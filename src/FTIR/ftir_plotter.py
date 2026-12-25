@@ -239,7 +239,7 @@ def flat_is_flat(f):
         return True
     schema = f.attrs.get('schema', '')
     if isinstance(schema, bytes):
-        schema = schema.decode('latin1')
+        schema = schema.decode('utf-8', errors='replace')
     return str(schema) == 'flat'
 
 def flat_string_col(f, name, count, decode):
@@ -385,7 +385,7 @@ def snip_background(y, iterations=40):
 def _decode(val):
     """Normalizes an HDF5 attribute (bytes / numpy bytes / array) to a clean str."""
     if isinstance(val, bytes):
-        return val.decode('latin1').rstrip('\x00').strip()
+        return val.decode('utf-8', errors='replace').rstrip('\x00').strip()
     if isinstance(val, np.ndarray):
         return _decode(val.tolist())
     if isinstance(val, (list, tuple)) and val:
@@ -409,7 +409,7 @@ def load_raman_data(file_path):
 
     if ext in ('.jdx', '.dx', '.jcm'):
         return _load_jcamp(file_path, base_id)
-    elif ext in ('.txt', '.csv', '.dat', '.asc', '.spc'):
+    elif ext in ('.txt', '.csv', '.dat', '.asc'):
         return _load_two_column(file_path, base_id)
     else:
         raise ValueError(f"Unsupported file extension: {ext}")
@@ -665,40 +665,20 @@ def _parse_two_column_text(text, base_id):
 # RRUFF REFERENCE DATABASE (download / cache / search)
 # ==========================================
 
-def entry_readable(grp, names=('peaks',)):
-    """True when the named datasets in this group can actually be read.
-
-    A single corrupt entry used to make an entire library unloadable: HDF5 says
-    "filter returned failure during read" and the exception escaped the loader,
-    so rod_raman_library.h5 -- 1,125 of 1,133 entries perfectly fine -- failed
-    outright. Probing the datasets the loader needs eagerly lets the good
-    entries load and the bad ones be counted.
-
-    Only eagerly-read datasets are probed. A corrupt x/y curve still surfaces
-    later, when that reference is actually overlaid.
-    """
+def entry_readable(grp, names=('peaks', 'intensities')):
+    """True when the named datasets in this group can actually be read."""
     for nm in names:
         if nm not in grp:
             continue
         try:
-            grp[nm][:1]
-        except (OSError, ValueError, KeyError):
+            grp[nm][:]
+        except (OSError, ValueError, KeyError, TypeError):
             return False
     return True
 
 
 def sniff_library_kind(path):
-    """Which of our schemas is this .h5? -> 'flat' | 'rruff' | 'library' | None.
-
-    The app used to offer a RRUFF-only .h5 button alongside a generic one, so a
-    COD or flat library opened through the RRUFF door was rejected as "not a
-    RRUFF library ('spectra' group missing)" -- a schema complaint for a
-    perfectly good file. One entry point plus this sniffer removes the choice.
-
-    RRUFF libraries store measured x/y curves and keep peaks in a group
-    ATTRIBUTE; the builder also stamps Format. COD/ROD/Open Specy libraries store
-    peaks as DATASETS. Flat libraries have no /spectra group at all.
-    """
+    """Which of our schemas is this .h5? -> 'flat' | 'rruff' | 'library' | None."""
     if not H5_AVAILABLE:
         return None
     try:
@@ -709,7 +689,7 @@ def sniff_library_kind(path):
                 return None
             fmt = f.attrs.get('Format', f.attrs.get('format', ''))
             if isinstance(fmt, bytes):
-                fmt = fmt.decode('latin1')
+                fmt = fmt.decode('utf-8', errors='replace')
             if 'rruff' in str(fmt).lower():
                 return 'rruff'
             for nm in list(f['spectra'].keys())[:8]:
@@ -724,10 +704,8 @@ def sniff_library_kind(path):
 
 
 def load_rruff_h5_library(path):
-    """Reads a consolidated RRUFF library .h5 (built by build_rruff_library.py).
-    Returns {'path', 'entries': [{group, name, id, quality, peaks(np.array)}]}.
-    Spectra x/y are read lazily from the file when a reference is overlaid."""
-    _damaged_entries = 0
+    """Reads a consolidated RRUFF library .h5 (built by build_rruff_ir_library.py)."""
+    damaged_entries = 0
     if not H5_AVAILABLE:
         raise ImportError("Reading .h5 libraries requires 'h5py' (pip install h5py).")
     entries = []
@@ -737,13 +715,14 @@ def load_rruff_h5_library(path):
         sp = f['spectra']
         for gname in sp:
             g = sp[gname]
-            # Skip an entry whose data cannot be decompressed rather than
-            # losing the whole library to it (see entry_readable).
-            if not entry_readable(g):
-                _damaged_entries += 1
+            try:
+                a = g.attrs
+                peaks = np.asarray(g['peaks'][:], dtype=float) if 'peaks' in g else (
+                    np.asarray(a['peaks'], dtype=float) if 'peaks' in a else np.array([]))
+                inten = np.asarray(g['intensities'][:], dtype=float) if 'intensities' in g else np.array([])
+            except (OSError, ValueError, KeyError):
+                damaged_entries += 1
                 continue
-            a = g.attrs
-            peaks = np.asarray(a['peaks'], dtype=float) if 'peaks' in a else np.array([])
             entries.append({
                 'group': gname,
                 'name': _decode(a.get('name', gname)),
@@ -751,10 +730,11 @@ def load_rruff_h5_library(path):
                 'url': _decode(a.get('url', '')),
                 'quality': _decode(a.get('quality', '')),
                 'peaks': peaks,
+                'intensities': inten,
             })
     if not entries:
         raise ValueError("Library contains no spectra.")
-    return {'path': path, 'entries': entries}
+    return {'path': path, 'entries': entries, 'damaged': damaged_entries}
 
 
 def rruff_url(name, rid, stored=None):
@@ -781,22 +761,18 @@ def load_speclib_h5(path):
     the dataset when present, else the attribute. x/y stay on disk and are read
     lazily when a reference is actually overlaid.
     """
+    damaged_entries = 0
     if not H5_AVAILABLE:
         raise ImportError("Reading .h5 libraries requires 'h5py' (pip install h5py).")
     entries = []
     with h5py.File(path, 'r') as f:
         if 'spectra' not in f:
-            # A flat-schema library has no /spectra group: the reflections
-            # live in one concatenated array with an offset index, which is
-            # ~16x smaller for a peaks-only set. Detected, not configured.
             if flat_is_flat(f):
-                def _dec_any(v):
-                    return v.decode('latin1') if isinstance(v, bytes) else str(v)
-                _fs = _dec_any(f.attrs.get('source', '')) or 'Library'
-                entries = flat_entries(f, _fs, _dec_any, None)
+                _fs = _decode(f.attrs.get('source', '')) or 'Library'
+                entries = flat_entries(f, _fs, _decode, None)
                 if not entries:
                     raise ValueError("Flat library contains no patterns.")
-                return {'path': path, 'source': _fs, 'entries': entries}
+                return {'path': path, 'source': _fs, 'entries': entries, 'damaged': 0}
             raise ValueError("Not a reference library file ('spectra' group missing).")
         file_source = _decode(f.attrs.get('source', '')) or 'Library'
         technique = _decode(f.attrs.get('technique', ''))
@@ -804,12 +780,22 @@ def load_speclib_h5(path):
         for gname in sp:
             g = sp[gname]
             a = g.attrs
-            if 'peaks' in g:
-                peaks = np.asarray(g['peaks'][:], dtype=float)
-            elif 'peaks' in a:
-                peaks = np.asarray(a['peaks'], dtype=float)
-            else:
-                peaks = np.array([])
+            try:
+                if 'peaks' in g:
+                    peaks = np.asarray(g['peaks'][:], dtype=float)
+                elif 'peaks' in a:
+                    peaks = np.asarray(a['peaks'], dtype=float)
+                else:
+                    peaks = np.array([])
+                if 'intensities' in g:
+                    inten = np.asarray(g['intensities'][:], dtype=float)
+                elif 'intensities' in a:
+                    inten = np.asarray(a['intensities'], dtype=float)
+                else:
+                    inten = np.array([])
+            except (OSError, ValueError, KeyError):
+                damaged_entries += 1
+                continue
             source = _decode(a.get('source', '')) or file_source
             sid = (_decode(a.get('rruff_id', '')) or _decode(a.get('rod_id', ''))
                    or gname)
@@ -823,11 +809,12 @@ def load_speclib_h5(path):
                 'spectrum_type': _decode(a.get('spectrum_type', '')),
                 'url': _decode(a.get('url', '')),
                 'peaks': peaks,
+                'intensities': inten,
             })
     if not entries:
         raise ValueError("Library contains no spectra.")
     return {'path': path, 'source': file_source, 'technique': technique,
-            'entries': entries}
+            'entries': entries, 'damaged': damaged_entries}
 
 
 # ==========================================
@@ -969,8 +956,10 @@ def nist_fetch_ir(sid, index=0, timeout=45, use_cache=True):
         if "##" not in text:
             raise ValueError(f"NIST returned no JCAMP data for {sid} index {index}")
         try:
-            with open(path, "w", encoding="utf-8") as fh:
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
                 fh.write(text)
+            os.replace(tmp, path)
         except Exception:
             pass
     x, y, header = parse_jcamp_dx(text)
@@ -1110,7 +1099,7 @@ class FTIRPlotterGUI:
         s_row.pack(fill="x", pady=(4, 0))
         ttk.Label(s_row, text="Δ+:", font=("Helvetica", 8)).pack(side="left")
         self.ent_offset_step = ttk.Entry(s_row, width=7)
-        self.ent_offset_step.insert(0, "100")
+        self.ent_offset_step.insert(0, "0.1")
         self.ent_offset_step.pack(side="left", padx=(1, 8))
         ttk.Label(s_row, text="×%:", font=("Helvetica", 8)).pack(side="left")
         self.ent_scale_step = ttk.Entry(s_row, width=5)
@@ -1212,8 +1201,6 @@ class FTIRPlotterGUI:
         ttk.Button(mf, text="📚 Add .h5 librar(ies)…", command=self.db_add_libraries).pack(fill="x", pady=2)
 
         ttk.Separator(mf, orient="horizontal").pack(fill="x", pady=4)
-
-        ttk.Separator(mf, orient="horizontal").pack(fill="x", pady=4)
         ttk.Label(mf, text="NIST WebBook (online)", font=("Helvetica", 8, "bold")).pack(anchor="w")
         nist_mode_row = ttk.Frame(mf)
         nist_mode_row.pack(fill="x", pady=2)
@@ -1312,7 +1299,7 @@ class FTIRPlotterGUI:
         self.result_table.heading("Dataset", text="Dataset / Spectrum")
         self.result_table.heading("Peak", text="Peak Index")
         self.result_table.heading("Center", text="Center (cm⁻¹)")
-        self.result_table.heading("Amplitude", text="Amplitude (counts)")
+        self.result_table.heading("Amplitude", text="Amplitude (abs.)")
         self.result_table.heading("FWHM", text="FWHM (cm⁻¹)")
 
         self.result_table.column("Dataset", width=160, anchor="w")
@@ -1413,7 +1400,7 @@ class FTIRPlotterGUI:
         if key_to_remove in self.active_datasets:
             del self.active_datasets[key_to_remove]
         for k in list(self.active_datasets.keys()):
-            if k.endswith(f"_{key_to_remove}"):
+            if k.startswith("__fit_") and k.endswith(f"_{key_to_remove}"):
                 del self.active_datasets[k]
         self.replot_and_refresh_canvas()
 
@@ -1470,7 +1457,8 @@ class FTIRPlotterGUI:
                     window_span = 10.0
                     self.ent_norm_span.delete(0, tk.END)
                     self.ent_norm_span.insert(0, "10")
-                data_keys = [k for k in self.active_datasets.keys() if not k.startswith("__fit_")]
+                data_keys = [k for k in self.active_datasets.keys()
+                             if not k.startswith("__fit_") and not k.startswith("__ref_")]
                 will_normalize = False
                 for key in data_keys:
                     angles = self.active_datasets[key]['angles']
@@ -1515,7 +1503,8 @@ class FTIRPlotterGUI:
         if not self.active_datasets:
             messagebox.showwarning("No Data", "No active spectra to baseline-correct.")
             return
-        data_keys = [k for k in self.active_datasets.keys() if not k.startswith("__fit_")]
+        data_keys = [k for k in self.active_datasets.keys()
+                     if not k.startswith("__fit_") and not k.startswith("__ref_")]
         if not data_keys: return
         self.save_to_history()
         self.clear_fitted_artists()
@@ -1591,15 +1580,18 @@ class FTIRPlotterGUI:
             window = 11
             self.ent_smooth_win.delete(0, tk.END)
             self.ent_smooth_win.insert(0, "11")
+        data_keys = [k for k in self.active_datasets.keys()
+                     if not k.startswith("__fit_") and not k.startswith("__ref_")
+                     and len(self.active_datasets[k]['intensities']) > window]
+        if not data_keys:
+            return
         self.save_to_history()
         self.clear_fitted_artists()
-        data_keys = [k for k in self.active_datasets.keys() if not k.startswith("__fit_") and not k.startswith("__ref_")]
         smoothed_count = 0
         for key in data_keys:
             y = self.active_datasets[key]['intensities']
-            if len(y) > window:
-                self.active_datasets[key]['intensities'] = savgol_filter(y, window, polyorder=2)
-                smoothed_count += 1
+            self.active_datasets[key]['intensities'] = savgol_filter(y, window, polyorder=2)
+            smoothed_count += 1
         if smoothed_count > 0:
             self.replot_and_refresh_canvas()
             self.status_var.set(f"Smoothed {smoothed_count} spectra (Savgol window={window}).")
@@ -1734,8 +1726,8 @@ class FTIRPlotterGUI:
                        ("All Files", "*.*")]
         )
         if not files: return
-        self.save_to_history()
         loaded_count = 0; error_logs = []
+        pending = []
         for file_path in files:
             try:
                 spectra = load_raman_data(file_path)
@@ -1743,10 +1735,13 @@ class FTIRPlotterGUI:
                 error_logs.append(f"{os.path.basename(file_path)}: {str(e)}")
                 continue
             for i, spec in enumerate(spectra):
-                # Unique key per spectrum (a single .h5 holds many)
                 key = f"{file_path}::{i}"
                 if key in self.active_datasets:
                     continue
+                pending.append((key, spec))
+        if pending:
+            self.save_to_history()
+            for key, spec in pending:
                 self.active_datasets[key] = {'angles': spec['x'], 'intensities': spec['y'], 'label': spec['label']}
                 loaded_count += 1
         if loaded_count > 0:
@@ -1766,8 +1761,9 @@ class FTIRPlotterGUI:
                 continue
             ang, intset = data['angles'], data['intensities']
             mask = (ang >= xmin) & (ang <= xmax)
-            data['angles'] = ang[mask]
-            data['intensities'] = intset[mask]
+            if np.any(mask):
+                data['angles'] = ang[mask]
+                data['intensities'] = intset[mask]
         self.replot_and_refresh_canvas()
 
     def export_active_data_to_csv(self):
@@ -1781,7 +1777,7 @@ class FTIRPlotterGUI:
                 b_name = "".join(c if (c.isalnum() or c in "-.") else "_" for c in raw_name).strip("_")
                 if not b_name:
                     b_name = "spectrum"
-                out_path = os.path.join(out_dir, f"raman_{b_name}.csv")
+                out_path = os.path.join(out_dir, f"ftir_{b_name}.csv")
                 header = "Wavenumber (cm-1),Absorbance\n"
                 with open(out_path, "w", encoding="utf-8") as fo:
                     fo.write(header)
@@ -1878,7 +1874,7 @@ class FTIRPlotterGUI:
             try:
                 step = float(self.ent_offset_step.get().strip())
             except ValueError:
-                step = 100.0
+                step = 0.1
             y = y + step * direction
         else:  # scale (multiply)
             try:
@@ -1934,10 +1930,12 @@ class FTIRPlotterGUI:
     def _add_reference(self, x, y, label, key, rruff_name=None, rruff_id=None, rruff_url_=None):
         """Scales a reference to the current data maximum and stores it."""
         data_keys = [k for k in self.active_datasets.keys()
-                     if not k.startswith("__fit_") and not k.startswith("__ref_")]
-        if data_keys and np.max(y) > 0:
+                     if not k.startswith("__fit_") and not k.startswith("__ref_")
+                     and len(self.active_datasets[k]['intensities']) > 0]
+        if data_keys and len(y) > 0 and np.max(y) > 0:
             max_scale = max(np.max(self.active_datasets[k]['intensities']) for k in data_keys)
-            y = (y / np.max(y)) * max_scale
+            if max_scale > 0:
+                y = (y / np.max(y)) * max_scale
         self.active_datasets[key] = {'angles': x, 'intensities': y, 'label': label,
                                      'rruff_name': rruff_name, 'rruff_id': rruff_id,
                                      'rruff_url': rruff_url_}
@@ -2206,7 +2204,7 @@ class FTIRPlotterGUI:
         y = np.asarray(d['intensities'], dtype=float)
         if x.size < 5:
             return []
-        stamp = (int(x.size), float(y[0]), float(y[-1]))
+        stamp = (int(x.size), float(x[0]), float(x[-1]), float(y[0]), float(y[-1]))
         hit = self._peakid_peak_cache.get(key)
         if hit is not None and hit[0] == stamp:
             return hit[1]
@@ -2332,7 +2330,8 @@ class FTIRPlotterGUI:
                         'entries': self.rruff_lib['entries']})
         for i, lib in enumerate(self.spec_libs):
             src = (lib['entries'][0].get('source') if lib['entries'] else '') or 'Library'
-            out.append({'key': f'lib-{i}', 'label': f"{src} — {lib['name']}", 'kind': 'lib',
+            lib_key = 'lib:' + os.path.abspath(lib['path'])
+            out.append({'key': lib_key, 'label': f"{src} — {lib['name']}", 'kind': 'lib',
                         'count': len(lib['entries']), 'entries': lib['entries'], 'lib_index': i})
         if self.nist_mode_var.get() == 'online':
             out.append({'key': 'nist-online', 'label': 'NIST (online)', 'kind': 'online',
@@ -2813,6 +2812,8 @@ class FTIRPlotterGUI:
             else:
                 problems.append('%s: not one of our libraries (no /spectra group '
                                 'and no peaks_all/offsets)' % base)
+        if added:
+            self._lib_save_config()
         self.db_refresh()
         if problems:
             messagebox.showerror(
@@ -2848,11 +2849,17 @@ class FTIRPlotterGUI:
         self.spec_libs.append({'name': os.path.basename(path), 'path': path,
                                'entries': lib['entries'], 'active': bool(active),
                                'var': tk.BooleanVar(value=bool(active))})
+        lib_key = 'lib:' + os.path.abspath(path)
+        if not active:
+            self.db_disabled.add(lib_key)
+        else:
+            self.db_disabled.discard(lib_key)
         return True
 
     def _lib_remove(self, idx):
         if 0 <= idx < len(self.spec_libs):
-            del self.spec_libs[idx]
+            removed = self.spec_libs.pop(idx)
+            self.db_disabled.discard('lib:' + os.path.abspath(removed['path']))
             self._lib_save_config()
             self._lib_refresh_panel()
             self._lib_update_status()
@@ -2935,10 +2942,36 @@ class FTIRPlotterGUI:
         self.lib_status_var.set(f"Libraries: {len(hits)} match(es). Select and overlay.")
 
     def _lib_read_xy(self, hit):
-        with h5py.File(hit['lib_path'], 'r') as f:
-            g = f['spectra'][hit['group']]
-            x = np.array(g['x'][:], dtype=float)
-            y = np.array(g['y'][:], dtype=float)
+        if hit.get('lib_path') and hit.get('group') is not None:
+            try:
+                with h5py.File(hit['lib_path'], 'r') as f:
+                    if 'spectra' in f and hit['group'] in f['spectra']:
+                        g = f['spectra'][hit['group']]
+                        if 'x' in g and 'y' in g:
+                            x = np.array(g['x'][:], dtype=float)
+                            y = np.array(g['y'][:], dtype=float)
+                            return x, y
+            except Exception:
+                pass
+        # Flat or peaks-only library: synthesize Gaussian profile from stored bands
+        peaks = np.asarray(hit.get('peaks') if hit.get('peaks') is not None else [], dtype=float)
+        inten = np.asarray(hit.get('intensities') if hit.get('intensities') is not None else [], dtype=float)
+        if peaks.size == 0:
+            return np.array([]), np.array([])
+        if inten.size != peaks.size:
+            inten = np.ones_like(peaks)
+        xmin = max(0.0, float(np.min(peaks)) - 80.0)
+        xmax = float(np.max(peaks)) + 80.0
+        x = np.arange(xmin, xmax + 1.0, 1.0)
+        y = np.zeros_like(x)
+        sigma = 8.0
+        for c, h in zip(peaks, inten):
+            i0 = max(0, int(np.searchsorted(x, c - 6 * sigma)))
+            i1 = min(x.size, int(np.searchsorted(x, c + 6 * sigma)))
+            if i1 > i0:
+                y[i0:i1] += h * np.exp(-((x[i0:i1] - c) / sigma) ** 2)
+        if y.max() > 0:
+            y = y / y.max() * 100.0
         return x, y
 
     def lib_overlay_selected(self):

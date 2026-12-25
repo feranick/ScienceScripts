@@ -35,6 +35,7 @@ Examples
 import argparse
 import os
 import sys
+import tempfile
 import time
 
 import numpy as np
@@ -103,7 +104,7 @@ def entry_peaks(g, damaged=None):
 def copy_entry(dst_spectra, name, g, drop, keep_gzip, max_peaks):
     px, py = entry_peaks(g)
     if px is None:
-        return 0
+        return False, 0
     if max_peaks and px.size > max_peaks:
         # Keep the strongest, then restore ascending position order so the
         # loaders and the match code see the same convention as before.
@@ -125,7 +126,7 @@ def copy_entry(dst_spectra, name, g, drop, keep_gzip, max_peaks):
     for k, v in g.attrs.items():
         if k not in drop:
             out.attrs[k] = v
-    return px.size
+    return True, px.size
 
 
 # 'group' carries the source group name. Positional identity is not enough: an
@@ -245,16 +246,31 @@ def check_library(path):
                     ok += 1
             total = len(names)
         elif 'peaks_all' in f and 'offsets' in f:
-            # a flat library: one read either works or the file is unusable
+            # A flat library: actually decompress peaks_all/inten_all in chunks
+            # (not just shape metadata) so corrupt gzip chunks are detected.
             try:
-                n_pk = f['peaks_all'].shape[0]
+                pa = f['peaks_all']
+                n_pk = pa.shape[0]
                 offs = f['offsets'][:]
                 ok = max(0, offs.size - 1)
                 total = ok
                 if int(offs[-1]) != n_pk:
                     bad.append(('<offsets>', 'last offset %d != peaks_all length %d'
                                 % (int(offs[-1]), n_pk)))
-            except OSError as e:
+                chunk_len = 1 << 20
+                for start in range(0, n_pk, chunk_len):
+                    _ = pa[start:start + chunk_len]
+                if 'inten_all' in f:
+                    ia = f['inten_all']
+                    if ia.shape[0] != n_pk:
+                        bad.append(('<inten_all>', 'length %d != peaks_all length %d'
+                                    % (ia.shape[0], n_pk)))
+                    for start in range(0, ia.shape[0], chunk_len):
+                        _ = ia[start:start + chunk_len]
+                for col in ('name', 'formula', 'sg', 'url', 'id', 'group'):
+                    if col in f:
+                        _ = f[col][:]
+            except (OSError, ValueError) as e:
                 bad.append(('<arrays>', str(e).split('(')[0].strip()))
                 total = 0
         else:
@@ -342,9 +358,11 @@ def flat_convert(src_path, dest_path=None, drop=(), max_peaks=0, quiet=False,
         raise
     if not quiet:
         sz = os.path.getsize(final)
+        with h5py.File(final, 'r') as _hf:
+            n_written = int(_hf.attrs.get('count', len(names)))
         print('  flat layout: %s entries, %s reflections, %s  (%.2f KB/entry)'
-              % (format(len(names), ','), format(npk, ','), human(sz),
-                 sz / max(1, len(names)) / 1024))
+              % (format(n_written, ','), format(npk, ','), human(sz),
+                 sz / max(1, n_written) / 1024))
     return final
 
 
@@ -444,74 +462,109 @@ def main():
               'directory so libraries.json picks up the new file.')
         return
 
-    with h5py.File(args.src, 'r') as src:
-        if 'spectra' not in src:
-            sys.exit('%s has no /spectra group -- is it one of our libraries?'
-                     % args.src)
-        file_attrs = dict(src.attrs)
-        names = entry_names(src)
-        if args.limit:
-            names = names[:args.limit]
-        n = len(names)
-        print('  %s entries' % format(n, ','))
+    outdir = os.path.dirname(os.path.abspath(args.out or args.src))
+    os.makedirs(outdir, exist_ok=True)
+    shard_paths, written = [], []
+    total_peaks = 0
+    try:
+        with h5py.File(args.src, 'r') as src:
+            if 'spectra' not in src:
+                sys.exit('%s has no /spectra group -- is it one of our libraries?'
+                         % args.src)
+            file_attrs = dict(src.attrs)
+            names = entry_names(src)
+            if args.limit:
+                names = names[:args.limit]
+            n = len(names)
+            print('  %s entries' % format(n, ','))
 
-        # One shard unless asked otherwise. Sizes are only known as we go, so
-        # shards are cut on a running byte estimate and the count is not known
-        # up front -- hence the two-pass rename at the end.
-        budget = args.split_mb * 1e6 if args.split_mb else float('inf')
-        shard_paths, written = [], []
-        idx = 1
-        cur_path = '/tmp/_repack_shard_%d.h5' % idx
-        h, sp = open_shard(cur_path, file_attrs, args.src, idx, 1)
-        count_here = 0
-        total_peaks = 0
-        for i, nm in enumerate(names):
-            total_peaks += copy_entry(sp, nm, src['spectra'][nm], drop,
-                                      not args.no_compress, args.max_peaks)
-            count_here += 1
-            # ~2.5 KB/entry is the observed floor for this schema; good enough
-            # to cut shards on without flushing and stat-ing every iteration.
-            if count_here * 2560 >= budget:
-                h.attrs['count'] = count_here
-                h.close()
-                shard_paths.append(cur_path); written.append(count_here)
+            # One shard unless asked otherwise. Write temp files inside outdir so
+            # os.replace() never fails with EXDEV across filesystems, and open
+            # shards lazily so an exact-multiple count never leaves an empty shard.
+            budget = args.split_mb * 1e6 if args.split_mb else float('inf')
+            idx = 0
+            h = sp = cur_path = None
+            count_here = 0
+
+            def _start_shard():
+                nonlocal idx, h, sp, cur_path, count_here
                 idx += 1
-                cur_path = '/tmp/_repack_shard_%d.h5' % idx
+                fd, tmp_p = tempfile.mkstemp(prefix='_repack_shard_%02d_' % idx,
+                                             suffix='.h5', dir=outdir)
+                os.close(fd)
+                cur_path = tmp_p
                 h, sp = open_shard(cur_path, file_attrs, args.src, idx, 1)
                 count_here = 0
-            if (i + 1) % 20000 == 0:
-                print('    ... %s/%s entries (%.0fs)'
-                      % (format(i + 1, ','), format(n, ','), time.time() - t0))
-        h.attrs['count'] = count_here
-        h.close()
-        shard_paths.append(cur_path); written.append(count_here)
 
-    n_shards = len(shard_paths)
-    outdir = os.path.dirname(os.path.abspath(args.out or args.src))
-    finals = []
-    for i, (p, cnt) in enumerate(zip(shard_paths, written), start=1):
-        if n_shards == 1:
-            dest = args.out or os.path.join(outdir, stem + '_web.h5')
-        else:
-            dest = os.path.join(outdir, '%s_%02dof%02d.h5' % (stem, i, n_shards))
-            with h5py.File(p, 'a') as h:
-                h.attrs['shard'] = i
-                h.attrs['shard_of'] = n_shards
-        os.replace(p, dest)
-        finals.append((dest, cnt))
+            def _close_shard():
+                nonlocal h, sp, cur_path, count_here
+                if h is not None:
+                    h.attrs['count'] = count_here
+                    h.close()
+                    shard_paths.append(cur_path)
+                    written.append(count_here)
+                    h = sp = cur_path = None
+                    count_here = 0
+
+            for i, nm in enumerate(names):
+                if h is None:
+                    _start_shard()
+                wrote, npk = copy_entry(sp, nm, src['spectra'][nm], drop,
+                                        not args.no_compress, args.max_peaks)
+                if wrote:
+                    total_peaks += npk
+                    count_here += 1
+                    # ~2.5 KB/entry is the observed floor for this schema; good enough
+                    # to cut shards on without flushing and stat-ing every iteration.
+                    if count_here * 2560 >= budget:
+                        _close_shard()
+                if (i + 1) % 20000 == 0:
+                    print('    ... %s/%s entries (%.0fs)'
+                          % (format(i + 1, ','), format(n, ','), time.time() - t0))
+            _close_shard()
+
+        if not shard_paths or sum(written) == 0:
+            sys.exit('  no readable entries with peaks were copied; original untouched.')
+
+        n_shards = len(shard_paths)
+        if n_shards > 1:
+            for i, p in enumerate(shard_paths, start=1):
+                with h5py.File(p, 'a') as _h:
+                    _h.attrs['shard'] = i
+                    _h.attrs['shard_of'] = n_shards
+
+        # Verify temp shard(s) against the source BEFORE replacing destination(s),
+        # so an in-place repack (-o <same file>) truly checks against the original.
+        if args.verify:
+            verify(args.src, list(zip(shard_paths, written)),
+                   args.verify, drop, args.max_peaks)
+
+        finals = []
+        for i, (p, cnt) in enumerate(zip(shard_paths, written), start=1):
+            if n_shards == 1:
+                dest = args.out or os.path.join(outdir, stem + '_web.h5')
+            else:
+                dest = os.path.join(outdir, '%s_%02dof%02d.h5' % (stem, i, n_shards))
+            os.replace(p, dest)
+            finals.append((dest, cnt))
+    except BaseException:
+        for p in shard_paths:
+            if os.path.exists(p):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+        raise
 
     print()
     out_total = sum(os.path.getsize(d) for d, _ in finals)
     for d, cnt in finals:
         sz = os.path.getsize(d)
         print('  wrote %-46s %s  (%s entries, %.2f KB/entry)'
-              % (os.path.basename(d), human(sz), format(cnt, ','), sz / cnt / 1024))
+              % (os.path.basename(d), human(sz), format(cnt, ','), sz / max(1, cnt) / 1024))
     print('  total %s -> %s   (%.1fx smaller)'
-          % (human(src_size), human(out_total), src_size / out_total))
+          % (human(src_size), human(out_total), src_size / max(1, out_total)))
     print('  %s reflections carried over, in %.0fs' % (format(total_peaks, ','), time.time() - t0))
-
-    if args.verify:
-        verify(args.src, finals, args.verify, drop, args.max_peaks)
 
     print('\n  Next: re-run make_libraries_manifest.py on the serving directory '
           'so libraries.json picks up the new file(s).')

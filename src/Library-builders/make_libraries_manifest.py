@@ -217,14 +217,16 @@ def main(argv=None):
                 old = old.get("libraries", [])
             for item in old or []:
                 if isinstance(item, dict):
-                    key = os.path.basename(str(item.get("file") or item.get("url") or ""))
-                    if key:
-                        previous[key] = item
+                    raw_ref = str(item.get("file") or item.get("url") or "")
+                    if raw_ref:
+                        previous[raw_ref] = item
+                        previous.setdefault(os.path.basename(raw_ref), item)
         except Exception as e:                       # noqa: BLE001
             print(f"[warn] could not read existing {target}: {e}")
 
     names = sorted(f for f in os.listdir(folder)
-                   if f.lower().endswith((".h5", ".hdf5")))
+                   if f.lower().endswith((".h5", ".hdf5"))
+                   and os.path.isfile(os.path.join(folder, f)))
     if args.include:
         names = [n for n in names if args.include.lower() in n.lower()]
     if args.exclude:
@@ -263,7 +265,7 @@ def main(argv=None):
 
     if not entries:
         sys.exit("Found .h5 files, but none is a reference library "
-                 "(no top-level 'spectra' group).")
+                 "(no top-level 'spectra' group and no flat peaks_all/offsets).")
 
     payload = json.dumps(entries, indent=2, ensure_ascii=False) + "\n"
     if args.dry_run:

@@ -225,8 +225,10 @@ def fetch_cif(cod_id, cache_dir, timeout=30, retries=3, pause=0.34, ua=DEFAULT_U
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 text = resp.read().decode("utf-8", errors="ignore")
             if cache_path:
-                with open(cache_path, "w", encoding="utf-8") as fh:
+                tmp_path = cache_path + ".tmp"
+                with open(tmp_path, "w", encoding="utf-8") as fh:
                     fh.write(text)
+                os.replace(tmp_path, cache_path)
             time.sleep(pause)              # be polite to the COD servers
             return text
         except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError) as e:
@@ -477,11 +479,11 @@ def parse_args(argv=None):
                       help="Gaussian broadening sigma (default 0.10)")
 
     store = p.add_argument_group("storage / performance")
-    p.add_argument("--flat", action="store_true",
-                   help="write the consolidated layout (one concatenated peaks "
-                        "array plus an offset index): ~16x smaller than one "
-                        "group per entry, and read by the apps from "
-                        "2026.07.28.1 onward")
+    store.add_argument("--flat", action="store_true",
+                       help="write the consolidated layout (one concatenated peaks "
+                            "array plus an offset index): ~16x smaller than one "
+                            "group per entry, and read by the apps from "
+                            "2026.07.28.1 onward (implies --peaks-only)")
     store.add_argument("--peaks-only", dest="peaks_only", action="store_true",
                        help="store only reflection peaks (no broadened curve); ~5-10x smaller, "
                             "browser-friendly. Apps rebuild the curve on load. Ideal for huge sets.")
@@ -507,6 +509,9 @@ def parse_args(argv=None):
 
 def main(argv=None):
     args = parse_args(argv)
+    if args.flat and not args.peaks_only:
+        print("Note: --flat stores peaks only (no x/y curves); enabling --peaks-only.")
+        args.peaks_only = True
 
     ids = []
     if args.ids:
@@ -517,15 +522,19 @@ def main(argv=None):
 
     if ids:
         rows = rows_from_ids(ids)
-        # enrich with db3 metadata if available (nicer names/formulae)
+        # enrich with db3 metadata if available (chunked to stay below SQLite's bind limit)
         if args.db3 and os.path.exists(args.db3):
             con = sqlite3.connect(args.db3)
             con.row_factory = sqlite3.Row
-            q = ",".join("?" * len(ids))
-            meta = {r["file"]: dict(r) for r in con.execute(
-                f"SELECT file,sg,sgNumber,formula,calcformula,cellformula,"
-                f"mineral,chemname,commonname,Z FROM data WHERE file IN ({q})",
-                ids).fetchall()}
+            meta = {}
+            for i in range(0, len(ids), 500):
+                chunk = ids[i:i + 500]
+                q = ",".join("?" * len(chunk))
+                for r in con.execute(
+                    f"SELECT file,sg,sgNumber,formula,calcformula,cellformula,"
+                    f"mineral,chemname,commonname,Z FROM data WHERE file IN ({q})",
+                    chunk).fetchall():
+                    meta[r["file"]] = dict(r)
             con.close()
             for r in rows:
                 r.update(meta.get(r["file"], {}))
